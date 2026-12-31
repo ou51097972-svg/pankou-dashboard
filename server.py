@@ -1352,6 +1352,482 @@ def get_snapshot(board_type, force=False):
 
 
 # ==========================================================================
+# 港股 / 环球市场（美股 · 贵金属 · 原油 · 外汇）
+# ==========================================================================
+EXT_TTL = 6.0
+_ext_lock = threading.Lock()
+_ext_cache = {}
+
+HK_INDEXES = [("hkHSI", "恒生指数"), ("hkHSTECH", "恒生科技指数"), ("hkHSCEI", "国企指数")]
+HK_WATCH = [
+    ("hk00700", "腾讯控股"), ("hk09988", "阿里巴巴-W"), ("hk03690", "美团-W"), ("hk01810", "小米集团-W"),
+    ("hk09618", "京东集团-SW"), ("hk09999", "网易"), ("hk09888", "百度集团-W"), ("hk00981", "中芯国际"),
+    ("hk01211", "比亚迪股份"), ("hk00388", "香港交易所"), ("hk01299", "友邦保险"), ("hk00005", "汇丰控股"),
+    ("hk00939", "建设银行"), ("hk01398", "工商银行"), ("hk00883", "中国海洋石油"), ("hk02318", "中国平安"),
+    ("hk01024", "快手-W"), ("hk02899", "紫金矿业"), ("hk09961", "携程集团-S"), ("hk09868", "小鹏汽车-W"),
+    ("hk02015", "理想汽车-W"), ("hk02382", "舜宇光学科技"), ("hk02020", "安踏体育"), ("hk00268", "金蝶国际"),
+]
+US_INDEXES = [("usDJI", "道琼斯"), ("usIXIC", "纳斯达克"), ("usINX", "标普500"), ("usHXC", "中国金龙指数")]
+US_STOCKS = [
+    ("usAAPL", "苹果"), ("usMSFT", "微软"), ("usNVDA", "英伟达"), ("usGOOG", "谷歌-C"),
+    ("usAMZN", "亚马逊"), ("usMETA", "Meta"), ("usTSLA", "特斯拉"), ("usAVGO", "博通"),
+    ("usAMD", "超威半导体"), ("usTSM", "台积电"), ("usNFLX", "奈飞"), ("usPLTR", "Palantir"),
+    ("usBABA", "阿里巴巴"), ("usPDD", "拼多多"), ("usJD", "京东"), ("usBIDU", "百度"),
+    ("usCOIN", "Coinbase"), ("usJPM", "摩根大通"), ("usMSTR", "Strategy"), ("usORCL", "甲骨文"),
+]
+COMMODITIES = [
+    ("hf_GC", "纽约黄金", "metal"), ("hf_XAU", "伦敦金现货", "metal"),
+    ("hf_SI", "纽约白银", "metal"), ("hf_XAG", "伦敦银现货", "metal"),
+    ("hf_CL", "WTI原油", "energy"), ("hf_OIL", "布伦特原油", "energy"), ("hf_NG", "美国天然气", "energy"),
+]
+FOREX = [
+    ("whUSDX", "美元指数", "USDX"), ("whUSDCNY", "美元/人民币(在岸)", "USDCNY"),
+    ("whEURUSD", "欧元/美元", "EURUSD"), ("whUSDJPY", "美元/日元", "USDJPY"),
+    ("whGBPUSD", "英镑/美元", "GBPUSD"), ("whAUDUSD", "澳元/美元", "AUDUSD"),
+    ("whUSDHKD", "美元/港元", "USDHKD"), ("whUSDCAD", "美元/加元", "USDCAD"), ("whUSDCHF", "美元/瑞郎", "USDCHF"),
+]
+
+
+def _tx_text(symbols, referer="https://gu.qq.com/", chunk=50):
+    """腾讯批量行情原始文本（GBK），返回 {symbol: 引号内文本}；单批失败不影响其余"""
+    out = {}
+    for i in range(0, len(symbols), chunk):
+        part = symbols[i:i + chunk]
+        try:
+            r = _session().get("https://qt.gtimg.cn/q=" + ",".join(part),
+                               timeout=(2.2, 3.6), headers={"Referer": referer})
+            r.raise_for_status()
+            r.encoding = "gbk"
+            for seg in r.text.split(";"):
+                seg = seg.strip()
+                if "=" not in seg or '"' not in seg:
+                    continue
+                key = seg.split("=")[0].replace("v_", "").strip()
+                out[key] = seg.split('"')[1]
+        except Exception:  # noqa
+            continue
+    return out
+
+
+def _hk_quotes():
+    """腾讯港股：指数 + 核心个股（一次批量请求）"""
+    syms = [x[0] for x in HK_INDEXES] + [x[0] for x in HK_WATCH]
+    lines = _tx_text(syms)
+    if not lines:
+        raise RuntimeError("腾讯港股行情为空")
+    idx, watch = [], []
+    for sym, name in HK_INDEXES:
+        raw = lines.get(sym)
+        if not raw:
+            continue
+        f = raw.split("~")
+        if len(f) < 38:
+            continue
+        amt = _num(f[36])
+        idx.append({"code": f[2] or sym, "symbol": sym, "name": name, "price": _num(f[3]),
+                    "prev": _num(f[4]), "chg": _num(f[31]), "pct": _num(f[32]),
+                    "high": _num(f[33]), "low": _num(f[34]),
+                    "amount": round(amt * 1e4, 2) if amt else None, "time": f[30]})
+    for sym, name in HK_WATCH:
+        raw = lines.get(sym)
+        if not raw:
+            continue
+        f = raw.split("~")
+        if len(f) < 38:
+            continue
+        watch.append({"code": f[2] or sym[2:], "symbol": sym, "name": f[1] or name,
+                      "price": _num(f[3]), "prev": _num(f[4]), "chg": _num(f[31]), "pct": _num(f[32]),
+                      "high": _num(f[33]), "low": _num(f[34]), "amount": _num(f[37]),
+                      "volume": _num(f[6]), "time": f[30]})
+    if not idx:
+        raise RuntimeError("腾讯港股指数解析失败")
+    watch.sort(key=lambda x: -(x.get("amount") or 0))
+    return idx, watch
+
+
+def _hk_indices_sina():
+    r = _session().get("https://hq.sinajs.cn/list=rt_hkHSI,rt_hkHSCEI,rt_hkHSTECH",
+                       timeout=(2.2, 3.6), headers={"Referer": "https://finance.sina.com.cn/"})
+    r.raise_for_status()
+    r.encoding = "gbk"
+    name_map = {"rt_hkHSI": "恒生指数", "rt_hkHSCEI": "国企指数", "rt_hkHSTECH": "恒生科技指数"}
+    out = []
+    for seg in r.text.split(";"):
+        seg = seg.strip()
+        if "=" not in seg or '"' not in seg:
+            continue
+        key = seg.split("=")[0].replace("var hq_str_", "").strip()
+        if key not in name_map:
+            continue
+        f = seg.split('"')[1].split(",")
+        if len(f) < 19:
+            continue
+        amt = _num(f[11])
+        out.append({"code": f[0], "symbol": key, "name": name_map[key], "price": _num(f[6]),
+                    "prev": _num(f[3]), "chg": _num(f[7]), "pct": _num(f[8]),
+                    "high": _num(f[4]), "low": _num(f[5]),
+                    "amount": round(amt * 1000, 2) if amt else None,
+                    "time": (f[17].replace("/", "-") + " " + f[18]) if len(f) > 18 else ""})
+    if not out:
+        raise RuntimeError("新浪港股指数为空")
+    return out
+
+
+def _sina_hk_list(sort, asc, num):
+    d = http_json("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHKStockData",
+                  params={"page": 1, "num": num, "sort": sort, "asc": asc,
+                          "node": "qbgg_hk", "symbol": "", "_s_r_a": "page"},
+                  timeout=(2.5, 4.5), referer="https://finance.sina.com.cn/", retries=1)
+    rows = d if isinstance(d, list) else []
+    out = []
+    for x in rows:
+        amt = _num(x.get("amount"))
+        out.append({"code": str(x.get("symbol") or "").zfill(5),
+                    "name": str(x.get("name") or "").strip(),
+                    "price": _num(x.get("lasttrade")), "pct": _num(x.get("changepercent")),
+                    "amount": amt, "volume": _num(x.get("volume")),
+                    "high": _num(x.get("high")), "low": _num(x.get("low")),
+                    "time": str(x.get("ticktime") or "").replace("/", "-")})
+    return out
+
+
+def _hk_pick(rows, limit=10, min_rows=4):
+    """从已排序的榜单里过滤低流动性小票（优先 5000万港元成交额门槛），返回 (结果, 门槛)"""
+    for thr in (5e7, 2e7, 0):
+        sel = [x for x in rows if x.get("pct") is not None and (x.get("amount") or 0) >= thr]
+        if len(sel) >= min_rows or thr == 0:
+            return sel[:limit], thr
+    return [], 0
+
+
+def _hk_session():
+    now = _now()
+    date = now.strftime("%Y-%m-%d")
+    if now.weekday() >= 5:
+        return {"state": "closed", "text": "休市（周末）", "date": date}
+    half = (now.month, now.day) in ((12, 24), (12, 31))
+    hm = now.hour * 100 + now.minute
+    if hm < 930:
+        st, tx = "pre", "未开盘"
+    elif hm < 1200:
+        st, tx = "trading", "交易中"
+    elif half:
+        st, tx = "closed", "已收盘（半日市）"
+    elif hm < 1300:
+        st, tx = "lunch", "午间休市"
+    elif hm < 1600:
+        st, tx = "trading", "交易中"
+    else:
+        st, tx = "closed", "已收盘"
+    return {"state": st, "text": tx, "date": date, "half_day": half}
+
+
+def _us_eastern(now=None):
+    """北京时间 -> 美东时间（无 tzdata 依赖，按 3 月第二个周日 / 11 月第一个周日切换夏令时）"""
+    now = now or _now()
+
+    def nth_sunday(y, m, n):
+        d = datetime(y, m, 1, tzinfo=CST)
+        return d + timedelta(days=((6 - d.weekday()) % 7) + 7 * (n - 1))
+
+    start = nth_sunday(now.year, 3, 2).replace(hour=15)   # 02:00 EST = 北京 15:00
+    end = nth_sunday(now.year, 11, 1).replace(hour=14)    # 02:00 EDT = 北京 14:00
+    off = -12 if start <= now < end else -13   # 北京 -> 美东：夏令时 -12h，冬令时 -13h
+    return now + timedelta(hours=off)
+
+
+def _us_session():
+    et = _us_eastern()
+    hm = et.hour * 100 + et.minute
+    if et.weekday() >= 5:
+        st, tx = "closed", "休市（周末）"
+    elif hm < 400:
+        st, tx = "closed", "休市"
+    elif hm < 930:
+        st, tx = "pre", "盘前"
+    elif hm < 1600:
+        st, tx = "trading", "交易中"
+    elif hm < 2000:
+        st, tx = "after", "盘后"
+    else:
+        st, tx = "closed", "已收盘"
+    return {"state": st, "text": tx, "et_date": et.strftime("%Y-%m-%d"), "et_time": et.strftime("%H:%M")}
+
+
+def _tx_us_quotes():
+    syms = [x[0] for x in US_INDEXES] + [x[0] for x in US_STOCKS]
+    lines = _tx_text(syms)
+    if not lines:
+        raise RuntimeError("腾讯美股行情为空")
+    idx, stocks = [], []
+    for group, target in ((US_INDEXES, idx), (US_STOCKS, stocks)):
+        for sym, name in group:
+            raw = lines.get(sym)
+            if not raw:
+                continue
+            f = raw.split("~")
+            if len(f) < 38:
+                continue
+            target.append({"code": f[2] or sym, "symbol": sym, "name": f[1] or name,
+                           "price": _num(f[3]), "prev": _num(f[4]), "chg": _num(f[31]), "pct": _num(f[32]),
+                           "high": _num(f[33]), "low": _num(f[34]), "amount": _num(f[37]),
+                           "volume": _num(f[36]), "time": f[30]})
+    if not idx:
+        raise RuntimeError("腾讯美股指数解析失败")
+    stocks.sort(key=lambda x: -(x.get("amount") or 0))
+    return idx, stocks
+
+
+def _tx_commodities():
+    syms = [x[0] for x in COMMODITIES]
+    lines = _tx_text(syms)
+    if not lines:
+        raise RuntimeError("腾讯大宗商品行情为空")
+    out = []
+    for sym, name, group in COMMODITIES:
+        raw = lines.get(sym)
+        if not raw:
+            continue
+        f = [x.strip() for x in raw.split(",")]
+        if len(f) < 8:
+            continue
+        price = _num(f[0])
+        pct = _num(f[1])
+        high = _num(f[4])
+        low = _num(f[5])
+        settle = _num(f[7])
+        prev_close = _num(f[8]) if len(f) > 8 else None
+        base = settle if settle else prev_close
+        chg = round(price - base, 4) if (price is not None and base) else None
+        out.append({"code": sym.replace("hf_", ""), "symbol": sym,
+                    "name": name, "group": group,
+                    "price": price, "pct": pct, "chg": chg, "high": high, "low": low, "base": base,
+                    "time": f[6], "date": f[12] if len(f) > 12 else ""})
+    if not out:
+        raise RuntimeError("腾讯大宗商品解析失败")
+    return out
+
+
+def _sina_commodities():
+    r = _session().get("https://hq.sinajs.cn/list=" + ",".join(x[0] for x in COMMODITIES),
+                       timeout=(2.2, 3.6), headers={"Referer": "https://finance.sina.com.cn/"})
+    r.raise_for_status()
+    r.encoding = "gbk"
+    meta = {x[0]: (x[1], x[2]) for x in COMMODITIES}
+    out = []
+    for seg in r.text.split(";"):
+        seg = seg.strip()
+        if "=" not in seg or '"' not in seg:
+            continue
+        key = seg.split("=")[0].replace("var hq_str_", "").strip()
+        f = seg.split('"')[1].split(",")
+        if key not in meta or len(f) < 14:
+            continue
+        price, settle, prev_close = _num(f[0]), _num(f[7]), _num(f[8])
+        base = settle if settle else prev_close
+        pct = round((price - base) / base * 100, 2) if (price is not None and base) else None
+        chg = round(price - base, 4) if (price is not None and base) else None
+        out.append({"code": key.replace("hf_", ""), "symbol": key,
+                    "name": meta[key][0], "group": meta[key][1], "price": price, "pct": pct,
+                    "chg": chg, "high": _num(f[4]), "low": _num(f[5]), "base": base,
+                    "time": f[6], "date": f[12] if len(f) > 12 else ""})
+    if not out:
+        raise RuntimeError("新浪大宗商品为空")
+    return out
+
+
+def _fmt_tx_time(v):
+    s = str(v or "")
+    if len(s) >= 12 and s.isdigit():
+        return f"{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]}"
+    return s
+
+
+def _tx_forex():
+    lines = _tx_text([x[0] for x in FOREX])
+    if not lines:
+        raise RuntimeError("腾讯外汇行情为空")
+    out = []
+    for sym, name, code in FOREX:
+        raw = lines.get(sym)
+        if not raw:
+            continue
+        f = raw.split("~")
+        if len(f) < 14:
+            continue
+        price = _num(f[3])
+        out.append({"code": f[2] or code, "symbol": sym, "name": name,
+                    "price": price, "chg": _num(f[12]), "pct": _num(f[13]),
+                    "high": _num(f[8]), "low": _num(f[9]), "prev": _num(f[6]),
+                    "time": _fmt_tx_time(f[5]), "dig": 2 if (price or 0) >= 10 else 4})
+    if not out:
+        raise RuntimeError("腾讯外汇解析失败")
+    return out
+
+
+def _sina_cnh():
+    r = _session().get("https://hq.sinajs.cn/list=fx_susdcnh", timeout=(2.2, 3.6),
+                       headers={"Referer": "https://finance.sina.com.cn/"})
+    r.raise_for_status()
+    r.encoding = "gbk"
+    for seg in r.text.split(";"):
+        seg = seg.strip()
+        if "fx_susdcnh" not in seg or '"' not in seg:
+            continue
+        f = seg.split('"')[1].split(",")
+        if len(f) < 13:
+            continue
+        return {"code": "USDCNH", "symbol": "fx_susdcnh", "name": "离岸人民币", "price": _num(f[8]),
+                "chg": _num(f[11]), "pct": _num(f[10]), "high": _num(f[6]), "low": _num(f[7]),
+                "prev": _num(f[3]), "time": f[0], "dig": 4}
+    raise RuntimeError("新浪离岸人民币为空")
+
+
+def _build_hk():
+    t0 = time.time()
+    errors, warnings, sources = [], [], {}
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_q = ex.submit(_hk_quotes)
+        f_amt = ex.submit(_sina_hk_list, "amount", 0, 12)
+        f_up = ex.submit(_sina_hk_list, "changepercent", 0, 95)
+        f_dn = ex.submit(_sina_hk_list, "changepercent", 1, 95)
+
+        idx, watch = [], []
+        try:
+            idx, watch = f_q.result()
+            sources["quotes"] = "腾讯行情"
+        except Exception as e:  # noqa
+            try:
+                idx = _hk_indices_sina()
+                sources["quotes"] = "新浪行情（备）"
+                warnings.append("港股指数：腾讯行情异常，已切至新浪备源（核心个股暂缺）")
+            except Exception as e2:  # noqa
+                errors.append("港股行情：" + str(e2)[:60])
+
+        def take(f, label):
+            try:
+                return f.result() or []
+            except Exception as e:  # noqa
+                errors.append(f"港股{label}：" + str(e)[:60])
+                return []
+
+        turnover = take(f_amt, "成交额榜")[:10]
+        up_raw = take(f_up, "涨幅榜")
+        dn_raw = take(f_dn, "跌幅榜")
+
+    gainers, thr_up = _hk_pick(up_raw)
+    losers, thr_dn = _hk_pick(dn_raw)
+    sources["ranks"] = "新浪港股列表"
+    thr = max(thr_up, thr_dn)
+    note = ("已剔除成交额低于 %.0f万港元的个股" % (thr / 1e4)) if thr else "未设成交额门槛"
+
+    sess = _hk_session()
+    today = _now().strftime("%Y-%m-%d")
+    qtimes = [x.get("time") or "" for x in watch] or [x.get("time") or "" for x in idx]
+    quote_time = max((q.replace("/", "-") for q in qtimes if q), default="")
+    if quote_time and quote_time[:10] != today and sess["state"] in ("trading", "lunch"):
+        sess = {"state": "closed", "text": "休市（最近交易日 " + quote_time[5:10] + "）", "date": today}
+
+    return {"ts": _ts_str(), "build_ms": int((time.time() - t0) * 1000),
+            "errors": errors, "warnings": warnings, "sources": sources,
+            "session": sess, "quote_time": quote_time, "indexes": idx, "watch": watch,
+            "ranks": {"turnover": turnover, "gainers": gainers, "losers": losers, "note": note}}
+
+
+def _build_global():
+    t0 = time.time()
+    errors, warnings, sources = [], [], {}
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_us = ex.submit(_tx_us_quotes)
+        f_cmd = ex.submit(_tx_commodities)
+        f_fx = ex.submit(_tx_forex)
+        f_cnh = ex.submit(_sina_cnh)
+
+        us_idx, us_stocks = [], []
+        try:
+            us_idx, us_stocks = f_us.result()
+            sources["us"] = "腾讯行情"
+        except Exception as e:  # noqa
+            errors.append("美股行情：" + str(e)[:60])
+
+        commodities = []
+        try:
+            commodities = f_cmd.result()
+            sources["commodities"] = "腾讯行情"
+        except Exception as e:  # noqa
+            try:
+                commodities = _sina_commodities()
+                sources["commodities"] = "新浪行情（备）"
+                warnings.append("大宗商品：腾讯行情异常，已切至新浪备源")
+            except Exception as e2:  # noqa
+                errors.append("大宗商品：" + str(e2)[:60])
+
+        fx = []
+        try:
+            fx = f_fx.result()
+            sources["fx"] = "腾讯行情"
+        except Exception as e:  # noqa
+            errors.append("外汇行情：" + str(e)[:60])
+
+        cnh = None
+        try:
+            cnh = f_cnh.result()
+            sources["cnh"] = "新浪行情"
+        except Exception:  # noqa
+            warnings.append("离岸人民币：新浪行情异常，暂缺")
+
+    if cnh:
+        merged = []
+        for x in fx:
+            merged.append(x)
+            if x.get("code") == "USDCNY":
+                merged.append(cnh)
+        if not any(x.get("code") == "USDCNH" for x in merged):
+            merged.append(cnh)
+        fx = merged
+
+    sess = _us_session()
+    us_time = ""
+    if us_idx:
+        us_time = max((x.get("time") or "" for x in us_idx if x.get("time")), default="")
+    if us_time and us_time[:10] != sess["et_date"] and sess["state"] in ("trading", "pre", "after"):
+        sess = {"state": "closed", "text": "休市（最近交易日 " + us_time[5:10] + "）",
+                "et_date": sess["et_date"], "et_time": sess["et_time"]}
+
+    return {"ts": _ts_str(), "build_ms": int((time.time() - t0) * 1000),
+            "errors": errors, "warnings": warnings, "sources": sources,
+            "session": sess, "us_time": us_time, "indexes": us_idx, "stocks": us_stocks,
+            "metals": [x for x in commodities if x["group"] == "metal"],
+            "energy": [x for x in commodities if x["group"] == "energy"], "fx": fx}
+
+
+def get_ext(kind, force=False):
+    """港股 / 环球市场快照（短缓存 + 失败沿用旧值）"""
+    now = time.time()
+    with _ext_lock:
+        e = _ext_cache.get(kind)
+    if e and not force and (now - e["ts"]) < EXT_TTL:
+        d = dict(e["data"])
+        d["served"] = {"cached": True, "age": round(now - e["ts"], 1)}
+        return d
+    try:
+        data = _build_hk() if kind == "hk" else _build_global()
+    except Exception as ex:  # noqa
+        if e and (now - e["ts"]) < STALE_TTL:
+            d = dict(e["data"])
+            d["served"] = {"cached": True, "age": round(now - e["ts"], 1)}
+            d["warnings"] = list(d.get("warnings") or []) + [
+                f"抓取异常，沿用 {_ts_str(e['ts'])} 缓存（{type(ex).__name__}）"]
+            return d
+        raise
+    with _ext_lock:
+        _ext_cache[kind] = {"ts": time.time(), "data": data}
+    d = dict(data)
+    d["served"] = {"cached": False}
+    return d
+
+
+# ==========================================================================
 # HTTP 服务
 # ==========================================================================
 class Handler(BaseHTTPRequestHandler):
@@ -1372,13 +1848,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
-        if u.path in ("/", "/index.html"):
-            path = os.path.join(BASE_DIR, "index.html")
+        pages = {"/": "index.html", "/index.html": "index.html",
+                 "/hk": "hk.html", "/hk.html": "hk.html",
+                 "/global": "global.html", "/global.html": "global.html"}
+        if u.path in pages:
+            page = pages[u.path]
+            path = os.path.join(BASE_DIR, page)
             try:
                 with open(path, "rb") as f:
                     self._send(200, f.read(), "text/html; charset=utf-8")
             except OSError:
-                self._send(404, "index.html not found", "text/plain; charset=utf-8")
+                self._send(404, page + " not found", "text/plain; charset=utf-8")
+            return
+        if u.path in ("/api/hk", "/api/global"):
+            qs = parse_qs(u.query)
+            force = (qs.get("fresh") or ["0"])[0] == "1"
+            try:
+                data = get_ext(u.path.rsplit("/", 1)[-1], force=force)
+                self._send(200, json.dumps(data, ensure_ascii=False))
+            except Exception as e:  # noqa
+                self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             return
         if u.path == "/api/snapshot":
             qs = parse_qs(u.query)

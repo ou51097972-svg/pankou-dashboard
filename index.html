@@ -345,6 +345,18 @@
     .es-metrics{grid-template-columns:repeat(2,1fr)}
     td:first-child, th:first-child{min-width:78px}
   }
+
+  /* ---------- 顶部导航（A股 / 港股 / 环球） ---------- */
+  .nav{display:inline-flex; align-items:center; gap:2px; padding:3px; border-radius:11px; background:rgba(255,255,255,.04); border:1px solid var(--line2); margin-right:auto}
+  .nav a{padding:5px 13px; border-radius:8px; font-size:12.5px; color:var(--muted); text-decoration:none; white-space:nowrap; transition:.15s; font-weight:500}
+  .nav a:hover{color:var(--text); background:rgba(78,140,255,.10)}
+  .nav a.active{background:rgba(78,140,255,.22); color:#cfe0ff; box-shadow:inset 0 0 0 1px rgba(78,140,255,.35)}
+  @media (max-width:900px){
+    .topbar{flex-wrap:wrap}
+    .nav{order:3; width:100%; display:flex; margin-right:0}
+    .nav a{flex:1; text-align:center; padding:6px 4px}
+    .controls{order:4; width:100%; justify-content:flex-start}
+  }
 </style>
 </head>
 <body>
@@ -357,6 +369,11 @@
       <div class="sub">两市成交 · 市场热度 · 主力资金异动 · 板块涨跌</div>
     </div>
   </div>
+  <nav class="nav">
+    <a href="/" class="active">A股盘口</a>
+    <a href="/hk">港股</a>
+    <a href="/global">美股·大宗·外汇</a>
+  </nav>
   <div class="controls">
     <div class="status-pill" id="statusPill"><span class="dot"></span><span id="sessionText">连接中</span></div>
     <label class="label-inline">刷新间隔
