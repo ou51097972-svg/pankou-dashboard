@@ -240,6 +240,7 @@
     <a href="/">A股盘口</a>
     <a href="/hk">港股</a>
     <a href="/global" class="active">美股·大宗·外汇</a>
+    <a id="navClose" href="/close" style="display:none">收盘复盘</a>
   </nav>
   <div class="controls">
     <div class="status-pill" id="statusPill"><span class="dot"></span><span id="sessionText">连接中</span></div>
@@ -521,6 +522,26 @@
   });
 
   load();
+})();
+</script>
+
+<script>
+/* 收盘复盘入口：仅 A 股午间休市与收盘后显示（交易中隐藏），每 30 秒校验一次 */
+(function(){
+  var el = document.getElementById('navClose');
+  if(!el) return;
+  if(el.classList && el.classList.contains('active')){ el.style.display = ''; return; }
+  function sync(){
+    fetch('/api/nav', {cache: 'no-store'})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){
+        if(!d || typeof d.close_visible === 'undefined') return;
+        el.style.display = d.close_visible ? '' : 'none';
+      })
+      .catch(function(){});
+  }
+  sync();
+  setInterval(sync, 30000);
 })();
 </script>
 </body>

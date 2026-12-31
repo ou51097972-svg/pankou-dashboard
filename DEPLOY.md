@@ -4,7 +4,7 @@
 
 ## 一、日常更新
 
-1. 修改本机 `dashboard/` 下的 `server.py` 或 `index.html`。
+1. 修改本机 `dashboard/` 下的 `server.py` 或页面文件。
 2. 打开 GitHub 上对应仓库 → `Add file` → `Upload files` → 拖入同名文件覆盖 → `Commit changes`。
 3. Railway 自动检测并重新部署，约 1–2 分钟；页面恢复即为新版本。
 
@@ -12,9 +12,9 @@
 
 ## 二、仓库需要包含的文件
 
-`server.py`、`index.html`、`hk.html`、`global.html`、`Procfile`、`railway.json`、`requirements.txt`、`etf_universe.json`、`etf_broad_universe.json`、`README.md`、`DEPLOY.md`
+`server.py`、`index.html`、`hk.html`、`global.html`、`close.html`、`Procfile`、`railway.json`、`requirements.txt`、`etf_universe.json`、`etf_broad_universe.json`、`README.md`、`DEPLOY.md`
 
-线上三个页面：`/`（A 股）、`/hk`（港股）、`/global`（美股·大宗·外汇），页面顶部导航可直接切换。新增页面后需把 `server.py`、`index.html`、`hk.html`、`global.html` 一并上传覆盖，Railway 才会提供新路由。
+线上四个页面：`/`（A 股）、`/hk`（港股）、`/global`（美股·大宗·外汇）、`/close`（A 股收盘复盘，入口在午间休市与收盘后显示），页面顶部导航可直接切换。新增页面或改动接口后需把 `server.py` 与对应页面一并上传覆盖，Railway 才会生效。
 
 ## 三、平台特性与注意点
 

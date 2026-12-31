@@ -1828,6 +1828,782 @@ def get_ext(kind, force=False):
 
 
 # ==========================================================================
+# 七、A 股每日收盘复盘（/close）
+# ==========================================================================
+CLOSE_INDICES = [
+    ("sh000001", "上证指数"), ("sz399001", "深证成指"), ("sz399006", "创业板指"),
+    ("sh000688", "科创50"), ("sh000300", "沪深300"), ("sh000016", "上证50"),
+    ("sh000905", "中证500"), ("sh000852", "中证1000"), ("sz399303", "国证2000"),
+    ("bj899050", "北证50"),
+]
+CLOSE_TREND_DAYS = 10
+
+
+def _close_quotes():
+    syms = ",".join(s for s, _ in CLOSE_INDICES)
+    r = _session().get("https://qt.gtimg.cn/q=" + syms,
+                       headers={"Referer": "https://gu.qq.com/"}, timeout=(2.5, 4.5))
+    r.raise_for_status()
+    r.encoding = "gbk"
+    names = dict(CLOSE_INDICES)
+    out = {}
+    for seg in r.text.split(";"):
+        seg = seg.strip()
+        if not seg or "=" not in seg or "~" not in seg:
+            continue
+        key = seg.split("=")[0].replace("v_", "").strip()
+        if key not in names:
+            continue
+        f = seg.split('"')[1].split("~")
+        if len(f) < 38:
+            continue
+        price, prev, op = _num(f[3]), _num(f[4]), _num(f[5])
+        high, low = _num(f[33]), _num(f[34])
+        pct, chg = _num(f[32]), _num(f[31])
+        if pct is None and price and prev:
+            pct = (price - prev) / prev * 100.0
+        if chg is None and price and prev:
+            chg = price - prev
+        out[key] = {
+            "symbol": key, "code": key[-6:], "name": names[key],
+            "price": price, "pct": pct, "change": chg, "open": op, "high": high, "low": low,
+            "prev_close": prev, "amount": (_num(f[37]) or 0.0) * 1e4,
+            "amplitude": ((high - low) / prev * 100.0) if (high and low and prev) else None,
+        }
+    if "sh000001" not in out or "sz399001" not in out:
+        raise RuntimeError("腾讯指数行情不完整")
+    return [out[s] for s, _ in CLOSE_INDICES if s in out]
+
+
+def _kline_tx_n(sec, n=CLOSE_TREND_DAYS + 3):
+    d = http_json("https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get",
+                  params={"param": f"{sec},day,,,{n},qfq"},
+                  referer="https://gu.qq.com/", timeout=(2.5, 4.5), retries=1)
+    k = ((d.get("data") or {}).get(sec)) or {}
+    arr = k.get("qfqday") or k.get("day") or []
+    out = []
+    for row in arr:
+        if len(row) >= 9:
+            out.append({"date": row[0], "close": _num(row[2]) or 0.0,
+                        "amount": (_num(row[8]) or 0.0) * 1e4})
+    if len(out) < 3:
+        raise RuntimeError("腾讯日K数据不足")
+    return out
+
+
+def close_turnover_trend(n=CLOSE_TREND_DAYS):
+    """近 n 个交易日两市合计成交额：含日环比、指数当日涨跌、5日均量对比、连续放/缩量天数。"""
+    sh = _kline_tx_n("sh000001", n + 4)
+    sz = _kline_tx_n("sz399001", n + 4)
+    szm = {x["date"]: x["amount"] for x in sz}
+    rows = []
+    for x in sh:
+        if x["date"] in szm:
+            rows.append({"date": x["date"], "close": x["close"],
+                         "amount": x["amount"] + szm[x["date"]]})
+    if len(rows) < 3:
+        raise RuntimeError("成交额趋势数据不足")
+    full = []
+    for i, r in enumerate(rows):
+        prev = rows[i - 1] if i > 0 else None
+        act = (((r["amount"] - prev["amount"]) / prev["amount"] * 100.0)
+               if prev and prev["amount"] else None)
+        ich = (((r["close"] - prev["close"]) / prev["close"] * 100.0)
+               if prev and prev["close"] else None)
+        full.append({**r, "change_pct": act, "idx_pct": ich})
+    out = {"rows": full[-n:]}
+    hist = [r["amount"] for r in full[:-1]]
+    if hist:
+        k5 = hist[-5:]
+        k5avg = sum(k5) / len(k5)
+        out["prev5_avg"] = k5avg
+        out["vs_prev5_pct"] = (((full[-1]["amount"] - k5avg) / k5avg * 100.0)
+                               if k5avg else None)
+    streak = 0
+    last_act = full[-1].get("change_pct")
+    if last_act is not None and abs(last_act) >= 0.5:
+        sign = 1 if last_act > 0 else -1
+        for r in reversed(full[1:]):
+            c = r.get("change_pct")
+            if c is None or (c > 0) != (sign > 0) or abs(c) < 0.5:
+                break
+            streak += sign
+    out["volume_streak"] = streak
+    return out
+
+
+def close_minute():
+    """上证指数当日分时（腾讯 minute/query）"""
+    sym = "sh000001"
+    d = http_json("https://web.ifzq.gtimg.cn/appstock/app/minute/query", params={"code": sym},
+                  referer="https://gu.qq.com/", timeout=(2.5, 4.5), retries=1)
+    m = ((d.get("data") or {}).get(sym)) or {}
+    data = m.get("data") or {}
+    pts = []
+    for seg in (data.get("data") or []):
+        p = str(seg).split()
+        if len(p) < 2:
+            continue
+        try:
+            pts.append([p[0][:4], float(p[1])])
+        except ValueError:
+            continue
+    if len(pts) < 10:
+        raise RuntimeError("分时数据不足")
+    raw_date = str(data.get("date") or "")
+    date_str = ("%s-%s-%s" % (raw_date[:4], raw_date[4:6], raw_date[6:8])) if len(raw_date) == 8 else raw_date
+    return {"date": date_str, "points": pts}
+
+
+def close_breadth():
+    """全市场涨跌分布、涨跌中位数/均值、主力净额合计、成交额榜（腾讯全市场快照）"""
+    rows = tencent_snapshot()
+    vals = []
+    for r in rows:
+        if r.get("suspended"):
+            continue
+        if r.get("pct") is None:
+            continue
+        vals.append(r)
+    if len(vals) < 100:
+        raise RuntimeError("全市场行情样本不足")
+    pcts = sorted(r["pct"] for r in vals)
+    n = len(pcts)
+    up = sum(1 for p in pcts if p > 0)
+    down = sum(1 for p in pcts if p < 0)
+    flat = n - up - down
+    mid = pcts[n // 2] if n % 2 else (pcts[n // 2 - 1] + pcts[n // 2]) / 2.0
+    mean = sum(pcts) / n
+    buckets = [
+        {"label": "≥7%", "count": sum(1 for p in pcts if p >= 7), "dir": "up"},
+        {"label": "3~7%", "count": sum(1 for p in pcts if 3 <= p < 7), "dir": "up"},
+        {"label": "0~3%", "count": sum(1 for p in pcts if 0 < p < 3), "dir": "up"},
+        {"label": "平盘", "count": flat, "dir": "flat"},
+        {"label": "0~-3%", "count": sum(1 for p in pcts if -3 < p < 0), "dir": "down"},
+        {"label": "-3~-7%", "count": sum(1 for p in pcts if -7 < p <= -3), "dir": "down"},
+        {"label": "≤-7%", "count": sum(1 for p in pcts if p <= -7), "dir": "down"},
+    ]
+    amt_up = sum((r.get("amount") or 0.0) for r in vals if (r.get("pct") or 0) > 0)
+    amt_down = sum((r.get("amount") or 0.0) for r in vals if (r.get("pct") or 0) < 0)
+    main_net = sum((r.get("main_net") or 0.0) for r in rows)
+    top_amt = sorted(vals, key=lambda r: -(r.get("amount") or 0.0))[:10]
+    return {
+        "total": n, "up": up, "down": down, "flat": flat,
+        "up_ratio": (up / n * 100.0) if n else 0.0,
+        "median": mid, "mean": mean, "buckets": buckets,
+        "amt_up": amt_up, "amt_down": amt_down,
+        "main_net": main_net,
+        "main_in": sum(1 for r in rows if (r.get("main_net") or 0.0) > 0),
+        "main_out": sum(1 for r in rows if (r.get("main_net") or 0.0) < 0),
+        "top_amount": [{"code": r["code"], "name": r["name"], "price": r["price"],
+                        "pct": r["pct"], "amount": r["amount"],
+                        "main_net": r.get("main_net") or 0.0} for r in top_amt],
+    }
+
+
+def _fmt_amount(v):
+    if v is None:
+        return "—"
+    a = abs(v)
+    if a >= 1e12:
+        return f"{v / 1e12:.2f}万亿"
+    if a >= 1e8:
+        return f"{v / 1e8:,.1f}亿"
+    return f"{v / 1e4:,.0f}万"
+
+
+def _fmt_signed_yi(v):
+    if v is None:
+        return "—"
+    return f"{v / 1e8:+,.1f}亿"
+
+
+def _md_date(trade_date):
+    try:
+        _, m, dd = str(trade_date).split("-")
+        return f"{int(m)}月{int(dd)}日"
+    except Exception:  # noqa
+        return str(trade_date or "")
+
+
+def _close_commentary(d):
+    """规则化收评：结论标签 + 摘要段落 + 6 条盘面要点（纯数据推导，不含预测）。"""
+    ind = {x["symbol"]: x for x in (d.get("indices") or [])}
+    sh, sz, cyb = ind.get("sh000001") or {}, ind.get("sz399001") or {}, ind.get("sz399006") or {}
+    t = d.get("turnover") or {}
+    b = d.get("breadth") or {}
+    p = d.get("pools") or {}
+    heat = d.get("heat") or {}
+    secs = d.get("sectors") or {}
+    ind_s = secs.get("industry") or {}
+    con_s = secs.get("concept") or {}
+    flow = d.get("fund") or {}
+    etf = d.get("etf") or {}
+    sh_pct, sz_pct, cyb_pct = sh.get("pct"), sz.get("pct"), cyb.get("pct")
+
+    up, down = b.get("up") or 0, b.get("down") or 0
+    up_ratio = (up / (up + down) * 100.0) if (up + down) else None
+    diff, diff_pct = t.get("diff"), t.get("diff_pct")
+
+    # —— 量能措辞 ——
+    if diff_pct is None:
+        vol_word, vol_tone = "量能持平", "flat"
+    elif diff_pct >= 10:
+        vol_word, vol_tone = "显著放量", "up"
+    elif diff_pct >= 3:
+        vol_word, vol_tone = "放量", "up"
+    elif diff_pct > -3:
+        vol_word, vol_tone = "量能持平", "flat"
+    elif diff_pct > -10:
+        vol_word, vol_tone = "缩量", "down"
+    else:
+        vol_word, vol_tone = "显著缩量", "down"
+
+    # —— 广度措辞 ——
+    if up_ratio is None:
+        breadth_word, breadth_tone = "涨跌互现", "flat"
+    elif up_ratio >= 80:
+        breadth_word, breadth_tone = "普涨", "up"
+    elif up_ratio >= 60:
+        breadth_word, breadth_tone = "涨多跌少", "up"
+    elif up_ratio >= 40:
+        breadth_word, breadth_tone = "涨跌互现", "flat"
+    elif up_ratio >= 20:
+        breadth_word, breadth_tone = "跌多涨少", "down"
+    else:
+        breadth_word, breadth_tone = "普跌", "down"
+
+    top_ind = ind_s.get("gainers") or []
+    lead_name = top_ind[0]["name"] if top_ind else ""
+    verdict = f"{vol_word}{breadth_word}" + (f" · {lead_name}领涨" if lead_name else "")
+
+    # —— 摘要段落 ——
+    parts = []
+    if sh.get("price") and sh_pct is not None:
+        trio = [x for x in (sh_pct, sz_pct, cyb_pct) if x is not None]
+        if trio and all(x > 0 for x in trio):
+            dir_word = "集体收涨"
+        elif trio and all(x < 0 for x in trio):
+            dir_word = "集体收跌"
+        else:
+            dir_word = "涨跌分化"
+        s = (f"{_md_date(d.get('trade_date'))}A股三大指数{dir_word}，"
+             f"上证指数{'涨' if sh_pct >= 0 else '跌'}{abs(sh_pct):.2f}%，收于{sh['price']:.2f}点")
+        if sz_pct is not None:
+            s += f"，深证成指{'涨' if sz_pct >= 0 else '跌'}{abs(sz_pct):.2f}%"
+        if cyb_pct is not None:
+            s += f"，创业板指{'涨' if cyb_pct >= 0 else '跌'}{abs(cyb_pct):.2f}%"
+        parts.append(s + "。")
+    if t.get("total"):
+        s = f"两市全天成交{_fmt_amount(t['total'])}"
+        if diff is not None and diff_pct is not None:
+            if abs(diff) > 1:
+                s += (f"，较上一交易日（{t.get('yday_date') or '上日'}）"
+                      f"{'放量' if diff > 0 else '缩量'}{_fmt_amount(abs(diff))}"
+                      f"（{diff_pct:+.2f}%）")
+            else:
+                s += "，与上一交易日基本持平"
+        parts.append(s + "。")
+    if b.get("total"):
+        s = (f"全市场{b['total']}只个股中，上涨{b['up']}只、下跌{b['down']}只，"
+             f"涨跌幅中位数{b.get('median', 0):+.2f}%")
+        if p:
+            s += (f"；涨停{p.get('zt', 0)}家、跌停{p.get('dt', 0)}家，"
+                  f"炸板率{p.get('broken_ratio', 0):.1f}%，最高{p.get('max_streak', 0)}连板")
+        parts.append(s + "。")
+    gain = [x for x in top_ind[:3] if x.get("pct") is not None]
+    lose = [x for x in (ind_s.get("losers") or []) if (x.get("pct") or 0) < 0][:2]
+    if gain:
+        s = "盘面上，" + "、".join(f"{x['name']}（{x['pct']:+.2f}%）" for x in gain) + "领涨"
+        if lose:
+            s += "；" + "、".join(f"{x['name']}（{x['pct']:+.2f}%）" for x in lose) + "逆势调整"
+        parts.append(s + "。")
+    in_sec = ind_s.get("inflow") or []
+    in_stock = flow.get("inflow") or []
+    if in_sec or in_stock or etf.get("net") is not None:
+        bits = []
+        if in_sec:
+            bits.append(f"行业主力净流入居前的是{in_sec[0]['name']}（{_fmt_signed_yi(in_sec[0].get('main_net'))}）")
+        if in_stock:
+            bits.append(f"个股主力净买入首位为{in_stock[0]['name']}（{_fmt_signed_yi(in_stock[0].get('main_net'))}）")
+        s = "资金方面，" + "，".join(bits)
+        if etf.get("net") is not None:
+            s += (f"；全市场{etf.get('count', 0)}只宽基ETF合计成交{_fmt_amount(etf.get('amount'))}，"
+                  f"主力{'净流入' if etf['net'] >= 0 else '净流出'}{_fmt_amount(abs(etf['net']))}")
+        parts.append(s + "。")
+    summary = "".join(parts)
+
+    # —— 要点条目 ——
+    bullets = []
+    # 1. 指数与风格
+    idx_bits = []
+    for sym, short in (("sh000001", "上证"), ("sz399001", "深成"), ("sz399006", "创业板"),
+                       ("sh000688", "科创50")):
+        x = ind.get(sym)
+        if x and x.get("pct") is not None:
+            idx_bits.append(f"{short} {x['pct']:+.2f}%")
+    sty = []
+    hs300, zz1000, sz50, zz500 = (ind.get("sh000300"), ind.get("sh000852"),
+                                  ind.get("sh000016"), ind.get("sh000905"))
+    if hs300 and zz1000 and hs300.get("pct") is not None and zz1000.get("pct") is not None:
+        sp = zz1000["pct"] - hs300["pct"]
+        if sp >= 0.8:
+            sty.append(f"小盘占优（中证1000 跑赢沪深300 {sp:.2f}pct）")
+        elif sp <= -0.8:
+            sty.append(f"大盘占优（沪深300 跑赢中证1000 {abs(sp):.2f}pct）")
+        else:
+            sty.append(f"大小盘均衡（中证1000 与沪深300 相差 {sp:+.2f}pct）")
+    if sz50 and cyb and sz50.get("pct") is not None and cyb.get("pct") is not None:
+        gv = cyb["pct"] - sz50["pct"]
+        if gv >= 0.8:
+            sty.append(f"成长占优（创业板指 跑赢上证50 {gv:.2f}pct）")
+        elif gv <= -0.8:
+            sty.append(f"价值占优（上证50 跑赢创业板指 {abs(gv):.2f}pct）")
+    if idx_bits:
+        bullets.append({"k": "指数", "tone": "up" if (sh_pct or 0) >= 0 else "down",
+                        "v": " · ".join(idx_bits) + ("；" + "，".join(sty) if sty else "")})
+    # 2. 量能
+    if t.get("total"):
+        s = (f"两市成交{_fmt_amount(t['total'])}，较上日"
+             f"{'放量' if (diff or 0) > 0 else '缩量'}{_fmt_amount(abs(diff or 0))}"
+             f"（{(diff_pct or 0):+.2f}%）")
+        if t.get("vs_prev5_pct") is not None:
+            s += f"，较前5日均量{(t['vs_prev5_pct']):+.1f}%"
+        st = t.get("volume_streak") or 0
+        if st >= 2:
+            s += f"，已连续{st}日放量"
+        elif st <= -2:
+            s += f"，已连续{abs(st)}日缩量"
+        bullets.append({"k": "量能", "tone": vol_tone, "v": s})
+    # 3. 情绪
+    if b.get("total") and p:
+        s = (f"上涨{b['up']}家 / 下跌{b['down']}家，涨跌幅中位数{b.get('median', 0):+.2f}%；"
+             f"涨停{p.get('zt', 0)}家、跌停{p.get('dt', 0)}家，炸板率{p.get('broken_ratio', 0):.1f}%，"
+             f"最高{p.get('max_streak', 0)}连板")
+        if heat.get("score") is not None:
+            s += f"；情绪温度 {heat['score']:.1f}（{heat.get('level', '')}）"
+        bullets.append({"k": "情绪", "tone": heat.get("tone") or "flat", "v": s})
+    # 4. 主线
+    con_top = [x for x in (con_s.get("gainers") or [])[:2] if x.get("pct") is not None]
+    sec_bits = []
+    if gain:
+        sec_bits.append("行业 " + "、".join(f"{x['name']} {x['pct']:+.2f}%" for x in gain[:3]))
+    if con_top:
+        sec_bits.append("概念 " + "、".join(f"{x['name']} {x['pct']:+.2f}%" for x in con_top))
+    if lose:
+        sec_bits.append("下跌 " + "、".join(f"{x['name']} {x['pct']:+.2f}%" for x in lose))
+    if sec_bits:
+        bullets.append({"k": "主线", "tone": "up", "v": "；".join(sec_bits)})
+    # 5. 资金
+    fund_bits = []
+    if b.get("main_net") is not None:
+        fund_bits.append(f"全市场主力净额 {_fmt_signed_yi(b['main_net'])}"
+                         f"（净流入 {b.get('main_in', 0)} 只 / 净流出 {b.get('main_out', 0)} 只）")
+    if in_sec:
+        fund_bits.append("行业主力净流入前三 " + "、".join(
+            f"{x['name']} {_fmt_signed_yi(x.get('main_net'))}" for x in in_sec[:3]))
+    if in_stock:
+        fund_bits.append(f"个股主力净买入首位 {in_stock[0]['name']} {_fmt_signed_yi(in_stock[0].get('main_net'))}")
+    if etf.get("net") is not None:
+        fund_bits.append(
+            f"宽基ETF {etf.get('count', 0)}只合计成交 {_fmt_amount(etf.get('amount'))}，"
+            f"主力{'净流入' if etf['net'] >= 0 else '净流出'} {_fmt_amount(abs(etf['net']))}"
+            f"（净流入 {etf.get('inflow', 0)} 只 / 净流出 {etf.get('outflow', 0)} 只）")
+    if fund_bits:
+        bullets.append({"k": "资金", "tone": "up" if b.get("main_net", 0) >= 0 else "down",
+                        "v": "；".join(fund_bits)})
+
+    return {
+        "verdict": verdict,
+        "vol_word": vol_word, "breadth_word": breadth_word,
+        "vol_tone": vol_tone, "breadth_tone": breadth_tone,
+        "summary": summary, "bullets": bullets,
+    }
+
+
+def _close_watch(d):
+    """明日关注：基于当日收盘数据的规则化推演（关键点位 / 量能门槛 / 关注要点 / 风险提示）。"""
+    ind = {x["symbol"]: x for x in (d.get("indices") or [])}
+    sh = ind.get("sh000001") or {}
+    t = d.get("turnover") or {}
+    b = d.get("breadth") or {}
+    p = d.get("pools") or {}
+    secs = d.get("sectors") or {}
+    ind_s = secs.get("industry") or {}
+    con_s = secs.get("concept") or {}
+    flow = d.get("fund") or {}
+    etf = d.get("etf") or {}
+    trend = t.get("trend") or []
+
+    cards, risks = [], []
+    close, high, low = sh.get("price"), sh.get("high"), sh.get("low")
+    closes = [r.get("close") for r in trend if r.get("close")]
+    amts = [r.get("amount") for r in trend if r.get("amount")]
+    ma5 = (sum(closes[-5:]) / 5.0) if len(closes) >= 5 else None
+    ma10 = (sum(closes[-10:]) / 10.0) if len(closes) >= 10 else None
+    amt5 = (sum(amts[-5:]) / 5.0) if len(amts) >= 5 else t.get("prev5_avg")
+    total = t.get("total")
+
+    # —— 上证关键点位 ——
+    levels = []
+
+    def _lv(label, value, note):
+        if not close or value is None:
+            return
+        dist = (value / close - 1.0) * 100.0
+        kind = "res" if value > close else ("sup" if value < close else "now")
+        levels.append({"label": label, "value": round(value, 2), "dist": round(dist, 2),
+                       "kind": kind, "note": note})
+
+    _lv("今日最高", high, "盘中高点")
+    _lv("5日线", ma5, "近5日收盘均线")
+    _lv("10日线", ma10, "近10日收盘均线")
+    _lv("今日最低", low, "盘中低点")
+    levels.sort(key=lambda x: -x["value"])
+
+    # —— 量能门槛 ——
+    vol = {
+        "today": total,
+        "line": amt5,
+        "line_pct": round((amt5 / total - 1.0) * 100.0, 2) if (amt5 and total) else None,
+        "prev5": t.get("prev5_avg"),
+        "streak": t.get("volume_streak") or 0,
+    }
+
+    # —— 关注要点 1：量能 ——
+    if total:
+        st = t.get("volume_streak") or 0
+        dp = t.get("diff_pct")
+        head = f"今日成交{_fmt_amount(total)}" + (f"（较上日{dp:+.2f}%）" if dp is not None else "")
+        if amt5:
+            gap = (amt5 / total - 1.0) * 100.0
+            gap_txt = f"较今日低{abs(gap):.1f}%" if gap <= 0 else f"较今日高{gap:.1f}%"
+            if st >= 2:
+                tone = "up"
+                txt = (f"{head}，已连续{st}日放量。明日量能线看5日均额{_fmt_amount(amt5)}（{gap_txt}），"
+                       f"守住则放量节奏延续，跌破则短线动能转弱。")
+            elif st <= -2:
+                tone = "down"
+                txt = (f"{head}，已连续{abs(st)}日缩量。明日需回到5日均额{_fmt_amount(amt5)}（{gap_txt}）上方，"
+                       f"才算量能企稳。")
+            else:
+                tone = "flat"
+                txt = (f"{head}，量能平稳。明日以5日均额{_fmt_amount(amt5)}（{gap_txt}）为观察线，"
+                       f"放量上台阶需超过今日成交额。")
+            cards.append({"tag": "量能", "tone": tone, "title": f"量能线 {_fmt_amount(amt5)}", "text": txt,
+                          "chips": [f"今日 {_fmt_amount(total)}", f"5日均额 {_fmt_amount(amt5)}"]})
+
+    # —— 关注要点 2：情绪 / 连板 ——
+    leaders = p.get("leaders") or []
+    zt, dt, br = p.get("zt") or 0, p.get("dt") or 0, p.get("broken_ratio") or 0.0
+    max_streak = p.get("max_streak") or 0
+    if leaders:
+        lead = leaders[0]
+        days = lead.get("days") or 1
+        chips = [f"{x.get('name', '')} {x.get('days', 1)}板" for x in leaders[:4] if x.get("name")]
+        if br >= 25:
+            tone = "down"
+            txt = (f"今日炸板率{br:.1f}%偏高，高位分歧加大；明日重点看{lead['name']}（{days}板）能否晋级，"
+                   f"若冲高回落需防情绪退潮扩散。")
+        elif br <= 12 and zt >= 50:
+            tone = "up"
+            txt = (f"今日涨停{zt}家、炸板率仅{br:.1f}%，封板意愿强；明日看{lead['name']}（{days}板）能否继续打开空间，"
+                   f"并留意2板梯队晋级率。")
+        else:
+            tone = "flat"
+            txt = (f"今日涨停{zt}家、炸板率{br:.1f}%、最高{max_streak}连板；明日以{lead['name']}（{days}板）为情绪锚，"
+                   f"观察连板梯队是否断层。")
+        cards.append({"tag": "情绪", "tone": tone, "title": f"连板高度看 {lead['name']}", "text": txt, "chips": chips})
+    elif zt:
+        cards.append({"tag": "情绪", "tone": "flat", "title": f"涨停 {zt} 家 · 无连板",
+                      "text": f"今日涨停{zt}家但无连板梯队，明日关注首板晋级率与炸板率（{br:.1f}%）变化。",
+                      "chips": []})
+
+    # —— 关注要点 3：主线 ——
+    top_ind = [x for x in (ind_s.get("gainers") or []) if x.get("pct") is not None and x["pct"] > 0]
+    top_con = [x for x in (con_s.get("gainers") or []) if x.get("pct") is not None and x["pct"] > 0]
+    if top_ind:
+        a = top_ind[0]
+        seg = f"{a['name']}（{a['pct']:+.2f}%）领涨"
+        net = a.get("main_net")
+        if net:
+            seg += f"、主力{'净流入' if net > 0 else '净流出'}{_fmt_amount(abs(net))}"
+        if a.get("leader"):
+            seg += f"，领涨股{a['leader']}"
+            if a.get("leader_pct") is not None:
+                seg += f"（{a['leader_pct']:+.2f}%）"
+        txt = seg + "。"
+        chips = [f"{a['name']} {a['pct']:+.2f}%"]
+        if top_con:
+            c = top_con[0]
+            txt += f"概念端{c['name']}（{c['pct']:+.2f}%）领涨，明日关注主线能否延续、资金是否向权重扩散。"
+            chips.append(f"{c['name']} {c['pct']:+.2f}%")
+        else:
+            txt += "明日关注该板块能否延续强势，以及资金是否向其他方向扩散。"
+        lose = [x for x in (ind_s.get("losers") or []) if (x.get("pct") or 0) < 0]
+        if lose:
+            chips.append(f"领跌 {lose[0]['name']} {lose[0]['pct']:+.2f}%")
+        cards.append({"tag": "主线", "tone": "up", "title": f"{a['name']} 领涨", "text": txt, "chips": chips})
+
+    # —— 关注要点 4：资金 ——
+    inflow = flow.get("inflow") or []
+    outflow = flow.get("outflow") or []
+    if inflow or outflow:
+        bits = []
+        if inflow:
+            bits.append("主力净买入居前：" + "、".join(
+                f"{x['name']}（{_fmt_signed_yi(x.get('main_net'))}）" for x in inflow[:3]))
+        if outflow:
+            bits.append(f"净卖出居首：{outflow[0]['name']}（{_fmt_signed_yi(outflow[0].get('main_net'))}）")
+        txt = "；".join(bits) + "。"
+        if etf.get("net") is not None:
+            txt += (f"宽基ETF主力{'净流入' if etf['net'] >= 0 else '净流出'}{_fmt_amount(abs(etf['net']))}，"
+                    f"明日留意上述净流入个股的承接与高位股资金兑现节奏。")
+        else:
+            txt += "明日留意上述净流入个股的承接与高位股资金兑现节奏。"
+        chips = []
+        if b.get("main_net") is not None:
+            chips.append(f"全市场主力 {_fmt_signed_yi(b['main_net'])}")
+        if etf.get("net") is not None:
+            chips.append(f"宽基ETF {_fmt_signed_yi(etf['net'])}")
+        cards.append({"tag": "资金", "tone": "up" if (b.get("main_net") or 0) >= 0 else "down",
+                      "title": "主力净买入方向", "text": txt, "chips": chips})
+
+    # —— 关注要点 5：风格 ——
+    hs300, zz1000 = ind.get("sh000300"), ind.get("sh000852")
+    sz50, cyb = ind.get("sh000016"), ind.get("sz399006")
+    if hs300 and zz1000 and hs300.get("pct") is not None and zz1000.get("pct") is not None:
+        sp = zz1000["pct"] - hs300["pct"]
+        if sp >= 0.8:
+            tone, s1 = "up", f"小盘占优（中证1000 跑赢沪深300 {sp:.2f}pct），明日关注风格能否延续，或向权重（上证50 / 沪深300）切换"
+        elif sp <= -0.8:
+            tone, s1 = "down", f"大盘占优（沪深300 跑赢中证1000 {abs(sp):.2f}pct），明日关注权重搭台后题材能否接力"
+        else:
+            tone, s1 = "flat", f"大小盘相对均衡（中证1000 与沪深300 相差 {sp:+.2f}pct），明日留意风格选择"
+        s2 = ""
+        if sz50 and cyb and sz50.get("pct") is not None and cyb.get("pct") is not None:
+            gv = cyb["pct"] - sz50["pct"]
+            if gv >= 0.8:
+                s2 = f"；成长占优（创业板指 跑赢上证50 {gv:.2f}pct）"
+            elif gv <= -0.8:
+                s2 = f"；价值占优（上证50 跑赢创业板指 {abs(gv):.2f}pct）"
+            else:
+                s2 = f"；成长价值均衡（创业板指与上证50 相差 {gv:+.2f}pct）"
+        chips = [f"沪深300 {hs300['pct']:+.2f}%", f"中证1000 {zz1000['pct']:+.2f}%"]
+        if sz50 and sz50.get("pct") is not None:
+            chips.append(f"上证50 {sz50['pct']:+.2f}%")
+        if cyb and cyb.get("pct") is not None:
+            chips.append(f"创业板指 {cyb['pct']:+.2f}%")
+        cards.append({"tag": "风格", "tone": tone, "title": "大小盘与成长价值", "text": s1 + s2 + "。", "chips": chips})
+
+    order = {"量能": 0, "情绪": 1, "主线": 2, "资金": 3, "风格": 4}
+    cards.sort(key=lambda x: order.get(x.get("tag"), 9))
+
+    # —— 风险提示 ——
+    if br >= 25:
+        risks.append({"tone": "down", "text": f"炸板率 {br:.1f}% 偏高，高位股分歧大，追涨需防炸板回撤"})
+    if dt >= 10:
+        risks.append({"tone": "down", "text": f"跌停 {dt} 家偏多，注意绩差股与高位股补跌"})
+    if close and ma5 and close < ma5:
+        risks.append({"tone": "down", "text": f"上证收于5日线（{ma5:.2f}）下方，短线趋势偏弱，关注能否收复"})
+    if total and amt5 and total < amt5 * 0.9:
+        risks.append({"tone": "flat", "text": f"成交额低于5日均额 {abs(total / amt5 - 1) * 100:.0f}%，量能不足"})
+    if b.get("main_net") is not None and b["main_net"] < -1e10:
+        risks.append({"tone": "down", "text": f"全市场主力净流出 {_fmt_amount(abs(b['main_net']))}，资金面偏谨慎"})
+    if zt and zt < 30:
+        risks.append({"tone": "flat", "text": f"涨停仅 {zt} 家，赚钱效应偏弱"})
+    if not risks:
+        risks.append({"tone": "flat", "text": "暂无显著风险信号；仍需留意隔夜外盘、汇率及消息面变化"})
+
+    # —— 一句话核心观察 ——
+    focus = []
+    if leaders and leaders[0].get("name"):
+        focus.append(f"{leaders[0]['name']}（{leaders[0].get('days') or 1}板）能否晋级")
+    if top_ind:
+        focus.append(f"{top_ind[0]['name']}主线延续性")
+    if amt5 and total:
+        focus.append(f"量能能否守住{_fmt_amount(amt5)}")
+    if not focus:
+        focus.append("量能与指数关键点位")
+    summary = "下一交易日核心观察：" + "、".join(focus) + "。"
+
+    return {
+        "summary": summary,
+        "close": close,
+        "levels": levels,
+        "volume": vol,
+        "cards": cards,
+        "risks": risks,
+    }
+
+
+_close_cache = {"ts": 0.0, "data": None}
+_close_lock = threading.Lock()
+CLOSE_TTL = 30.0
+
+
+def _build_close():
+    now = _now()
+    errors, warnings = [], []
+    sources = {}
+    daily, meta = resolve("daily", "昨日成交额", [("腾讯", daily_tencent), ("东方财富", daily_em)],
+                          errors, warnings)
+    sources["daily"] = meta
+    trade_date = (daily or {}).get("trade_date") or now.strftime("%Y-%m-%d")
+    state_text, state_key, elapsed_frac, elapsed_min = _session_state(now, trade_date)
+
+    with ThreadPoolExecutor(max_workers=9) as ex:
+        futs = {
+            "idx": ex.submit(resolve, "close_idx", "指数行情",
+                             [("腾讯", _close_quotes)], errors, warnings),
+            "pools": ex.submit(resolve, "pools", "涨跌停数据",
+                               [("东方财富", lambda: pools_em(trade_date)),
+                                ("财联社", lambda: pools_cls(trade_date))], errors, warnings),
+            "breadth": ex.submit(resolve, "close_breadth", "全市场分布",
+                                 [("腾讯", close_breadth)], errors, warnings),
+            "ind": ex.submit(resolve, "boards_industry", "行业板块榜",
+                             [("东方财富", lambda: boards_em("industry")),
+                              ("腾讯", lambda: boards_tencent("industry"))], errors, warnings),
+            "con": ex.submit(resolve, "boards_concept", "概念板块榜",
+                             [("东方财富", lambda: boards_em("concept")),
+                              ("腾讯", lambda: boards_tencent("concept"))], errors, warnings),
+            "flow": ex.submit(resolve, "flow", "个股资金榜",
+                              [("东方财富", flow_em), ("腾讯", flow_tencent)], errors, warnings),
+            "etf_all": ex.submit(resolve, "etf_all", "全市场宽基合计",
+                                 [("腾讯", etf_all)], errors, warnings),
+            "trend": ex.submit(resolve, "close_trend", "成交额趋势",
+                               [("腾讯", close_turnover_trend)], errors, warnings),
+            "minute": ex.submit(resolve, "close_minute", "上证分时",
+                                [("腾讯", close_minute)], errors, warnings),
+        }
+        res = {k: f.result() for k, f in futs.items()}
+
+    idx, m = res["idx"]
+    sources["indices"] = m
+    pools, m = res["pools"]
+    sources["pools"] = m
+    breadth, m = res["breadth"]
+    sources["breadth"] = m
+    ind_s, m = res["ind"]
+    sources["boards_industry"] = m
+    con_s, m = res["con"]
+    sources["boards_concept"] = m
+    flow, m = res["flow"]
+    sources["flow"] = m
+    etf_all_v, m = res["etf_all"]
+    sources["etf_all"] = m
+    trend, m = res["trend"]
+    sources["trend"] = m
+    minute, m = res["minute"]
+    sources["minute"] = m
+
+    idx_v = idx or []
+    by = {x["symbol"]: x for x in idx_v}
+    sh_amt = (by.get("sh000001") or {}).get("amount") or 0.0
+    sz_amt = (by.get("sz399001") or {}).get("amount") or 0.0
+    total = sh_amt + sz_amt
+    yday_total = (daily or {}).get("yday_total") or 0.0
+    diff = (total - yday_total) if (total and yday_total) else None
+    diff_pct = (diff / yday_total * 100.0) if (diff is not None and yday_total) else None
+    prev5 = (trend or {}).get("prev5_avg")
+
+    pools_v = pools or {"zt": 0, "zb": 0, "dt": 0, "max_streak": 0, "broken_ratio": 0.0,
+                        "ladder": {}, "leaders": []}
+    b_v = breadth or {"total": 0, "up": 0, "down": 0, "flat": 0, "up_ratio": 0.0,
+                      "median": 0.0, "mean": 0.0, "buckets": [], "amt_up": 0.0, "amt_down": 0.0,
+                      "main_net": 0.0, "main_in": 0, "main_out": 0, "top_amount": []}
+    bc = {"up": b_v.get("up") or 0, "down": b_v.get("down") or 0, "flat": b_v.get("flat") or 0}
+    heat = compute_heat(total, yday_total, bc, pools_v, elapsed_frac, state_key)
+
+    empty_sec = {"gainers": [], "losers": [], "inflow": [], "outflow": []}
+    m_v = minute or {}
+    out = {
+        "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "trade_date": trade_date,
+        "session": state_key,
+        "session_text": state_text,
+        "errors": errors, "warnings": warnings, "sources": sources,
+        "indices": idx_v,
+        "turnover": {
+            "sh": sh_amt, "sz": sz_amt, "total": total, "yday_total": yday_total,
+            "yday_date": (daily or {}).get("yday_date"), "diff": diff, "diff_pct": diff_pct,
+            "trend": (trend or {}).get("rows") or [], "prev5_avg": prev5,
+            "vs_prev5_pct": (trend or {}).get("vs_prev5_pct"),
+            "volume_streak": (trend or {}).get("volume_streak") or 0,
+        },
+        "breadth": b_v,
+        "pools": pools_v,
+        "heat": heat,
+        "sectors": {"industry": ind_s or empty_sec, "concept": con_s or empty_sec},
+        "fund": flow or {"inflow": [], "outflow": []},
+        "etf": etf_all_v or {},
+        "minute": {
+            "symbol": "sh000001",
+            "prev_close": (by.get("sh000001") or {}).get("prev_close"),
+            "date": m_v.get("date") or "",
+            "points": m_v.get("points") or [],
+        },
+    }
+    out["commentary"] = _close_commentary(out)
+    out["watch"] = _close_watch(out)
+    return out
+
+
+def get_close(force=False):
+    with _close_lock:
+        e = _close_cache
+        if e["data"] and not force and (time.time() - e["ts"] < CLOSE_TTL):
+            d = dict(e["data"])
+            d["served"] = {"cached": True, "age": round(time.time() - e["ts"], 1)}
+            return d
+        t0 = time.time()
+        data = _build_close()
+        data["build_ms"] = int((time.time() - t0) * 1000)
+        _close_cache.update(ts=time.time(), data=data)
+        d = dict(data)
+        d["served"] = {"cached": False}
+        return d
+
+
+# ==========================================================================
+# 导航入口状态（收盘复盘仅在 A 股午间休市与收盘后显示）
+# ==========================================================================
+_nav_cache = {"ts": 0.0, "data": None}
+_nav_lock = threading.Lock()
+NAV_TTL = 5.0
+
+
+def get_nav_state(now=None):
+    now = now or _now()
+    with _nav_lock:
+        c = _nav_cache
+        if c["data"] and (time.time() - c["ts"] < NAV_TTL):
+            return c["data"]
+    trade_date = now.strftime("%Y-%m-%d")
+    with _last_good_lock:
+        g = _last_good.get("daily")
+    if g:
+        try:
+            td = (g.get("data") or {}).get("trade_date")
+            if td:
+                trade_date = td
+        except Exception:  # noqa
+            pass
+    state_text, state_key, _, _ = _session_state(now, trade_date)
+    data = {
+        "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": trade_date,
+        "session": state_key,
+        "session_text": state_text,
+        "close_visible": state_key != "trading",
+        "rule": "A股午间休市与收盘后显示收盘复盘入口，交易中隐藏",
+    }
+    with _nav_lock:
+        _nav_cache.update(ts=time.time(), data=data)
+    return data
+
+
+# ==========================================================================
 # HTTP 服务
 # ==========================================================================
 class Handler(BaseHTTPRequestHandler):
@@ -1836,21 +2612,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
         data = body.encode("utf-8") if isinstance(body, str) else body
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
         try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def do_GET(self):
         u = urlparse(self.path)
         pages = {"/": "index.html", "/index.html": "index.html",
                  "/hk": "hk.html", "/hk.html": "hk.html",
-                 "/global": "global.html", "/global.html": "global.html"}
+                 "/global": "global.html", "/global.html": "global.html",
+                 "/close": "close.html", "/close.html": "close.html"}
         if u.path in pages:
             page = pages[u.path]
             path = os.path.join(BASE_DIR, page)
@@ -1869,6 +2646,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa
                 self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             return
+        if u.path == "/api/close":
+            qs = parse_qs(u.query)
+            force = (qs.get("fresh") or ["0"])[0] == "1"
+            try:
+                data = get_close(force=force)
+                self._send(200, json.dumps(data, ensure_ascii=False))
+            except Exception as e:  # noqa
+                self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+            return
         if u.path == "/api/snapshot":
             qs = parse_qs(u.query)
             board = (qs.get("board") or ["industry"])[0]
@@ -1876,6 +2662,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = get_snapshot(board, force=force)
                 self._send(200, json.dumps(data, ensure_ascii=False))
+            except Exception as e:  # noqa
+                self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+            return
+        if u.path == "/api/nav":
+            try:
+                self._send(200, json.dumps(get_nav_state(), ensure_ascii=False))
             except Exception as e:  # noqa
                 self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             return
