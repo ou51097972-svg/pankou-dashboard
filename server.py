@@ -17,10 +17,17 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import http.client
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit, urlencode
+
+CST = timezone(timedelta(hours=8))  # 统一按北京时间判断交易时段（云端容器多为 UTC）
+
+
+def _now():
+    return datetime.now(CST)
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -364,11 +371,11 @@ def _kline_tx(sec):
 
 
 def daily_em():
-    return _daily_from_rows(_kline_em("1.000001"), _kline_em("0.399001"), datetime.now())
+    return _daily_from_rows(_kline_em("1.000001"), _kline_em("0.399001"), _now())
 
 
 def daily_tencent():
-    return _daily_from_rows(_kline_tx("sh000001"), _kline_tx("sz399001"), datetime.now())
+    return _daily_from_rows(_kline_tx("sh000001"), _kline_tx("sz399001"), _now())
 
 
 # ==========================================================================
@@ -985,7 +992,7 @@ _last_good_lock = threading.Lock()
 
 
 def _ts_str(t=None):
-    return time.strftime("%H:%M:%S", time.localtime(t or time.time()))
+    return datetime.fromtimestamp(t or time.time(), CST).strftime("%H:%M:%S")
 
 
 def resolve(key, label, attempts, errors, warnings):
@@ -1069,7 +1076,7 @@ def _same_clock_cutoff(now):
 
 def yday_intraday(yday_date=None):
     """上日同刻两市累计成交额。yday_date: 'YYYY-MM-DD' 或 None（取清单中上一交易日）"""
-    now = datetime.now()
+    now = _now()
     cutoff = _same_clock_cutoff(now)
     if not cutoff:
         raise RuntimeError("未开盘，无可比时点")
@@ -1182,7 +1189,7 @@ def _session_state(now, trade_date):
 # 快照组装
 # ==========================================================================
 def _build(board_type):
-    now = datetime.now()
+    now = _now()
     errors, warnings = [], []
     sources = {}
 
@@ -1384,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             return
         if u.path == "/api/health":
-            self._send(200, json.dumps({"ok": True, "time": datetime.now().isoformat(),
+            self._send(200, json.dumps({"ok": True, "time": _now().isoformat(),
                                         "force_fallback": FORCE_FALLBACK}))
             return
         self._send(404, json.dumps({"error": "not found"}))
