@@ -1,0 +1,88 @@
+name: close-archive
+
+# 每个交易日收盘后把当天复盘摘要留档到 history/YYYY-MM-DD.json 并提交。
+# 同一交易日已有终版（final=true）会自动跳过，不产生提交。
+on:
+  schedule:
+    - cron: "10 7 * * 1-5"   # 北京时间 15:10（UTC 07:10）
+    - cron: "40 7 * * 1-5"   # 北京时间 15:40 兜底重试
+  workflow_dispatch: {}      # 也可在 Actions 页面手动点 Run workflow
+
+permissions:
+  contents: write            # 需要写权限才能把 history/ 提交回仓库
+
+concurrency:
+  group: close-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 抓取线上复盘并写入 history/
+        env:
+          SITE_URL: ${{ vars.DASHBOARD_URL }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+
+          base = (os.environ.get("SITE_URL") or "https://web-production-c6b167b3.up.railway.app").rstrip("/")
+          url = base + "/api/archive"
+          print("target:", url)
+          data = None
+          for i in range(3):
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "close-archive/1.0", "Accept": "application/json"})
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  break
+              except Exception as e:
+                  print("第 %d 次抓取失败：%s" % (i + 1, e), flush=True)
+                  if i < 2:
+                      time.sleep(20)
+          if data is None:
+              raise SystemExit("三次抓取均失败")
+          if not data.get("ok"):
+              raise SystemExit("当前不可留档：%s（session=%s）" % (data.get("reason"), data.get("session")))
+          td = str(data.get("trade_date") or "")
+          if len(td) != 10:
+              raise SystemExit("trade_date 异常：%r" % td)
+          path = os.path.join("history", td + ".json")
+          if data.get("existing") and os.path.exists(path):
+              print("history/%s.json 已是终版，跳过" % td)
+              raise SystemExit(0)
+          if not data.get("existing") and os.path.exists(path):
+              try:
+                  with open(path, "r", encoding="utf-8") as f:
+                      if json.load(f).get("final"):
+                          print("history/%s.json 已是终版，跳过" % td)
+                          raise SystemExit(0)
+              except SystemExit:
+                  raise
+              except Exception:
+                  pass
+          os.makedirs("history", exist_ok=True)
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data["doc"], f, ensure_ascii=False, indent=1)
+          print("已写入", path, "|", ((data["doc"].get("summary") or {}).get("verdict") or ""))
+          PY
+
+      - name: 提交变更
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history
+          if git diff --cached --quiet; then
+            echo "history/ 无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "chore(history): 收盘复盘留档 $(TZ=Asia/Shanghai date +%F)"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push && break
+            sleep 5
+          done
