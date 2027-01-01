@@ -163,6 +163,31 @@
   .wpct{font-weight:700}
   .wamt{color:var(--dim)}
 
+  /* ---------- 页头提示：个人学习参考 / AI 生成；隐藏自动降级横幅 ---------- */
+  .ai-notice{
+    display:inline-flex; align-items:center; gap:7px; flex:0 1 auto; min-width:0; max-width:100%;
+    padding:5px 11px; border-radius:999px;
+    font-size:12px; font-weight:700; letter-spacing:.2px; color:#ffe3a3; line-height:1.4;
+    background:linear-gradient(90deg, rgba(245,185,66,.22), rgba(255,138,61,.10) 65%, rgba(245,185,66,.05));
+    border:1px solid rgba(245,185,66,.55);
+    box-shadow:0 0 0 1px rgba(245,185,66,.08), 0 0 16px rgba(245,185,66,.14);
+  }
+  .ai-notice .ico{
+    flex:0 0 auto; width:16px; height:16px; border-radius:50%;
+    display:inline-flex; align-items:center; justify-content:center;
+    background:var(--gold); color:#1b1405; font-size:11px; font-weight:900; line-height:1;
+  }
+  .ai-notice .t{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0}
+  .ai-notice .hl{color:#ffd23f; font-weight:800}
+  #warnBanner{display:none!important}
+  .risk-hl{
+    display:inline-block; color:#ffd76a; font-weight:800; letter-spacing:.3px;
+    padding:1px 9px; border-radius:6px;
+    background:linear-gradient(90deg, rgba(245,185,66,.22), rgba(255,138,61,.10));
+    border:1px solid rgba(245,185,66,.45);
+    text-shadow:0 0 12px rgba(245,185,66,.35); white-space:nowrap;
+  }
+
   footer{padding:10px 26px 34px; max-width:1560px; margin:0 auto; font-size:11px; color:var(--dim); line-height:1.75}
   footer b{color:var(--muted)}
 
@@ -188,6 +213,7 @@
     .nav{order:3; width:100%; display:flex; margin-right:0}
     .nav a{flex:1; text-align:center; padding:6px 4px}
     .controls{order:4; width:100%; justify-content:flex-start}
+    .ai-notice{flex:1 0 100%}
     .meta-row,main{padding-left:16px; padding-right:16px}
     footer{padding-left:16px; padding-right:16px}
     .err-banner,.warn-banner{margin-left:16px; margin-right:16px}
@@ -198,6 +224,7 @@
     .stock-grid{grid-template-columns:repeat(2,1fr)}
   }
   @media (max-width:640px){
+    .ai-notice{font-size:11.5px; padding:4px 10px; gap:6px}
     main{padding:12px 12px 24px}
     .meta-row{padding:10px 12px 0; gap:8px 14px; font-size:11.5px}
     .meta-row .right{margin-left:0; width:100%}
@@ -238,6 +265,7 @@
     <a id="navClose" href="/close" style="display:none">收盘复盘</a>
   </nav>
   <div class="controls">
+    <div class="ai-notice" role="note" title="本网页为个人学习参考之用 · 全部内容由 AI 生成 · 请注意甄别 · 不构成投资建议"><span class="ico">!</span><span class="t">个人学习参考 · <span class="hl">全部 AI 生成</span> · <span class="hl">注意甄别</span></span></div>
     <div class="status-pill" id="statusPill"><span class="dot"></span><span id="sessionText">连接中</span></div>
     <label class="label-inline">刷新间隔
       <select id="intervalSel">
@@ -295,7 +323,7 @@
 <footer>
   <div><b>数据说明：</b>指数与核心个股来自腾讯行情，涨跌榜/成交额榜来自新浪港股全市场列表（按成交额与涨跌幅排序，已剔除成交额过低的细价股，门槛见榜单右上角）。指数卡片中的成交额取自行情接口原始成交额字段换算（万港元 → 港元），恒生指数一般接近港股大市成交，恒生科技/国企指数为对应指数成分口径。</div>
   <div>时段判断：港股交易日 09:30–12:00、13:00–16:00（香港与北京同时区）；平安夜（12/24）、除夕（12/31）为半日市，12:00 收盘。页面上方行情时间取自个股最新成交时间，收盘后为当日收盘价。</div>
-  <div>数据每 <span id="intervalEcho">10</span> 秒自动刷新，可随时暂停或切换刷新间隔。以上内容仅供参考，不构成投资建议，市场有风险，投资需谨慎。</div>
+  <div>数据每 <span id="intervalEcho">10</span> 秒自动刷新，可随时暂停或切换刷新间隔。以上内容仅供参考，不构成投资建议，<strong class="risk-hl">市场有风险，投资需谨慎。</strong></div>
 </footer>
 
 <script>

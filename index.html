@@ -221,7 +221,8 @@
 
   /* ---------- sections ---------- */
   .sec-head{display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:22px 0 12px}
-  .sec-title{display:flex; align-items:center; gap:9px; font-size:15px; font-weight:700; letter-spacing:.4px; white-space:nowrap}
+  .sec-title{display:flex; align-items:center; gap:9px; font-size:15px; font-weight:700; letter-spacing:.4px; white-space:nowrap; min-width:0; max-width:100%}
+  .sec-title .sub{flex:0 1 auto}
   .sec-title .bar{width:4px; height:16px; border-radius:2px; background:linear-gradient(180deg,#6ea2ff,#8b7bff)}
   .sec-title .sub{font-size:11.5px; color:var(--dim); font-weight:400; margin-left:2px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .two-col{display:grid; grid-template-columns:1fr 1fr; gap:14px}
@@ -258,6 +259,31 @@
   .leader-cell em{font-style:normal; font-size:10.5px; margin-left:4px}
   .empty-row td{text-align:center!important; color:var(--dim); padding:26px 0!important; font-size:12px}
 
+  /* ---------- 页头提示：个人学习参考 / AI 生成；隐藏自动降级横幅 ---------- */
+  .ai-notice{
+    display:inline-flex; align-items:center; gap:7px; flex:0 1 auto; min-width:0; max-width:100%;
+    padding:5px 11px; border-radius:999px;
+    font-size:12px; font-weight:700; letter-spacing:.2px; color:#ffe3a3; line-height:1.4;
+    background:linear-gradient(90deg, rgba(245,185,66,.22), rgba(255,138,61,.10) 65%, rgba(245,185,66,.05));
+    border:1px solid rgba(245,185,66,.55);
+    box-shadow:0 0 0 1px rgba(245,185,66,.08), 0 0 16px rgba(245,185,66,.14);
+  }
+  .ai-notice .ico{
+    flex:0 0 auto; width:16px; height:16px; border-radius:50%;
+    display:inline-flex; align-items:center; justify-content:center;
+    background:var(--gold); color:#1b1405; font-size:11px; font-weight:900; line-height:1;
+  }
+  .ai-notice .t{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0}
+  .ai-notice .hl{color:#ffd23f; font-weight:800}
+  #warnBanner{display:none!important}
+  .risk-hl{
+    display:inline-block; color:#ffd76a; font-weight:800; letter-spacing:.3px;
+    padding:1px 9px; border-radius:6px;
+    background:linear-gradient(90deg, rgba(245,185,66,.22), rgba(255,138,61,.10));
+    border:1px solid rgba(245,185,66,.45);
+    text-shadow:0 0 12px rgba(245,185,66,.35); white-space:nowrap;
+  }
+
   footer{margin-top:26px; padding-top:14px; border-top:1px solid var(--line2); font-size:11.5px; color:var(--dim); line-height:1.8}
   footer b{color:var(--muted); font-weight:600}
 
@@ -289,6 +315,7 @@
     .index-strip{grid-template-columns:1fr}
     .topbar{padding:11px 16px; flex-wrap:wrap; gap:10px}
     .controls{width:100%; justify-content:flex-start}
+    .ai-notice{flex:1 0 100%}
     .meta-row,main{padding-left:16px; padding-right:16px}
     .err-banner,.warn-banner{margin-left:16px; margin-right:16px}
     .big-amount .v{font-size:28px}
@@ -297,6 +324,7 @@
   }
   @media (max-width:640px){
     main{padding:12px 12px 26px}
+    .ai-notice{font-size:11.5px; padding:4px 10px; gap:6px}
     .meta-row{padding:10px 12px 0; gap:8px 14px; font-size:11.5px}
     .err-banner,.warn-banner{margin-left:12px; margin-right:12px; font-size:11.5px}
     .card{padding:14px 14px; border-radius:14px}
@@ -376,6 +404,7 @@
     <a id="navClose" href="/close" style="display:none">收盘复盘</a>
   </nav>
   <div class="controls">
+    <div class="ai-notice" role="note" title="本网页为个人学习参考之用 · 全部内容由 AI 生成 · 请注意甄别 · 不构成投资建议"><span class="ico">!</span><span class="t">个人学习参考 · <span class="hl">全部 AI 生成</span> · <span class="hl">注意甄别</span></span></div>
     <div class="status-pill" id="statusPill"><span class="dot"></span><span id="sessionText">连接中</span></div>
     <label class="label-inline">刷新间隔
       <select id="intervalSel">
@@ -537,8 +566,8 @@
   <footer>
     <div><b>说明：</b>两市成交额 = 沪市（上证指数）成交额 + 深市（深证成指口径）成交额；昨日全天成交取上一交易日日K数据；“较上日同刻”用腾讯五日分时中上一交易日截至当前时刻的累计成交额对比（午休取 11:30、收盘后取 15:00），开盘前不比较。涨跌家数为沪深两市（不含北交所）交易所口径统计。</div>
     <div><b>热度指数为自定口径：</b>涨跌比 30% + 涨跌停（含炸板率惩罚）25% + 量能（按时间进度折算）25% + 连板高度 20%，仅用于描述当前盘面温度，不代表对未来走势的判断。</div>
-    <div><b>宽基 ETF：</b>先截取基金简称中“ETF”之前的指数简称部分（避免“中银证券”等基金公司名干扰），再匹配宽基指数关键词：上证50/180/380/580/综指/指数/中盘、深证50/100/成指/深300/深100/深成、沪深300、中证500/800/1000/2000、中证A50/A100/A500、科创50/100/200/综指、创业板/50/200/综、双创50、科创创业、北证50、国证2000、中小100；并剔除增强/指增/成长/价值/红利/低波/质量/ESG/等权等策略风格，以及行业、主题、债券、货币、跨境、商品类。属关键词近似分类而非官方分类。区块顶部细带为“全市场宽基 ETF 合计”：清单取自新浪 ETF 列表并按同一套宽基关键词筛选（每日刷新一次），成交额与主力净额取自腾讯批量行情与资金接口，故为腾讯口径（主力=单笔≥20万元或≥6万股），统计口径为当日有成交的宽基 ETF，净额/成交额 = 合计主力净额 ÷ 有资金数据样本的合计成交额。其下为观察样本 159915（创业板ETF易方达）+ 510310（沪深300ETF易方达）的单只明细；下方成交榜与资金异动榜展示宽基 ETF 的 TOP 10。量比 = 当日均量 / 近 5 日均量。主源不可用时自动切换腾讯备源：指数与行情来自腾讯，ETF 主力净额为腾讯口径（单笔≥20 万元或≥6 万股，与东财分档不同），页面顶部横幅会提示。</div>
-    <div>数据每 <span id="intervalEcho">10</span> 秒自动刷新，可随时暂停或切换刷新间隔。接口数据可能有数秒延迟，页面展示仅供参考，不构成任何投资建议。市场有风险，投资需谨慎。</div>
+    <div><b>宽基 ETF：</b>先截取基金简称中“ETF”之前的指数简称部分（避免“中银证券”等基金公司名干扰），再匹配宽基指数关键词：上证50/180/380/580/综指/指数/中盘、深证50/100/成指/深300/深100/深成、沪深300、中证500/800/1000/2000、中证A50/A100/A500、科创50/100/200/综指、创业板/50/200/综、双创50、科创创业、北证50、国证2000、中小100；并剔除增强/指增/成长/价值/红利/低波/质量/ESG/等权等策略风格，以及行业、主题、债券、货币、跨境、商品类。属关键词近似分类而非官方分类。区块顶部细带为“全市场宽基 ETF 合计”：清单取自新浪 ETF 列表并按同一套宽基关键词筛选（每日刷新一次），成交额与主力净额取自腾讯批量行情与资金接口，故为腾讯口径（主力=单笔≥20万元或≥6万股），统计口径为当日有成交的宽基 ETF，净额/成交额 = 合计主力净额 ÷ 有资金数据样本的合计成交额。其下为观察样本 159915（创业板ETF易方达）+ 510310（沪深300ETF易方达）的单只明细；下方成交榜与资金异动榜展示宽基 ETF 的 TOP 10。量比 = 当日均量 / 近 5 日均量。主源不可用时自动切换腾讯备源：指数与行情来自腾讯，ETF 主力净额为腾讯口径（单笔≥20 万元或≥6 万股，与东财分档不同），降级切换在“数据源”一栏可见。</div>
+    <div>数据每 <span id="intervalEcho">10</span> 秒自动刷新，可随时暂停或切换刷新间隔。接口数据可能有数秒延迟，页面展示仅供参考，不构成任何投资建议。<strong class="risk-hl">市场有风险，投资需谨慎。</strong></div>
   </footer>
 </main>
 

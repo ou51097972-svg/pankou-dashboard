@@ -322,22 +322,23 @@ def indices_tencent():
 # 二、上一交易日成交额（日K）
 # ==========================================================================
 def _daily_from_rows(sh_rows, sz_rows, now):
+    """由日K最后两根推断最近交易日与上一交易日成交额。
+
+    注意：这里不再用“工作日 + 过了 09:15 就认定今天是交易日”的猜测 —— 法定节假日
+    （元旦、春节等）日K没有今日行，trade_date 自然停留在上一个真实交易日；
+    今天到底开不开市，交由 _resolve_day 结合腾讯行情时间戳判断。
+    """
     today = now.strftime("%Y-%m-%d")
-    last_date = sh_rows[-1]["date"]
-    t = now.time()
-    pre_open_today = (now.weekday() < 5 and last_date < today
-                      and t.hour * 60 + t.minute >= 9 * 60 + 15)
-    if last_date == today:
-        trade_date = today
-        y_sh, y_sz, y_date = sh_rows[-2]["amount"], sz_rows[-2]["amount"], sh_rows[-2]["date"]
-    elif pre_open_today:
-        trade_date = today
-        y_sh, y_sz, y_date = sh_rows[-1]["amount"], sz_rows[-1]["amount"], sh_rows[-1]["date"]
-    else:
-        trade_date = last_date
-        y_sh, y_sz, y_date = sh_rows[-2]["amount"], sz_rows[-2]["amount"], sh_rows[-2]["date"]
-    return {"trade_date": trade_date, "yday_date": y_date, "yday_sh": y_sh,
-            "yday_sz": y_sz, "yday_total": y_sh + y_sz}
+    last_date, prev_date = sh_rows[-1]["date"], sh_rows[-2]["date"]
+    last_sh, prev_sh = sh_rows[-1]["amount"], sh_rows[-2]["amount"]
+    last_sz, prev_sz = sz_rows[-1]["amount"], sz_rows[-2]["amount"]
+    return {
+        "trade_date": today if last_date == today else last_date,
+        "today_row": last_date == today,
+        "last_date": last_date, "last_sh": last_sh, "last_sz": last_sz,
+        "yday_date": prev_date, "yday_sh": prev_sh, "yday_sz": prev_sz,
+        "yday_total": prev_sh + prev_sz,
+    }
 
 
 def _kline_em(secid):
@@ -1167,10 +1168,76 @@ def compute_heat(total, yday_total, breadth, pools, elapsed_frac, state):
     }
 
 
-def _session_state(now, trade_date):
+# ------------------------- 交易日 / 交易时段判定（含法定节假日） -------------------------
+_qt_cache = {"ts": 0.0, "value": ""}
+_qt_lock = threading.Lock()
+QT_TTL = 12.0          # 腾讯行情时间戳缓存秒数
+OPEN_GRACE = 9 * 60 + 33   # 开盘后给行情刷新的宽限（此前后仅凭周末判断）
+
+
+def _a_quote_time():
+    """A 股最新行情时间戳（腾讯行情字段 30，形如 20261231161427）。
+    节假日（如元旦）行情时间戳会停留在上一个交易日，据此可直接判断“今天有没有真实成交”。"""
+    now = time.time()
+    with _qt_lock:
+        if _qt_cache["value"] and (now - _qt_cache["ts"] < QT_TTL):
+            return _qt_cache["value"]
+    val = ""
+    try:
+        r = _session().get("https://qt.gtimg.cn/q=sh000001",
+                           headers={"Referer": "https://gu.qq.com/"}, timeout=(2.0, 3.5))
+        r.raise_for_status()
+        r.encoding = "gbk"
+        for seg in r.text.split(";"):
+            if "v_sh000001=" not in seg or '"' not in seg:
+                continue
+            f = seg.split('"')[1].split("~")
+            raw = "".join(ch for ch in (f[30] if len(f) > 30 else "") if ch.isdigit())
+            if len(raw) >= 14:
+                val = (f"{raw[0:4]}-{raw[4:6]}-{raw[6:8]} "
+                       f"{raw[8:10]}:{raw[10:12]}:{raw[12:14]}")
+            break
+    except Exception:  # noqa
+        val = ""
+    if val:
+        with _qt_lock:
+            _qt_cache.update(ts=now, value=val)
+    return val
+
+
+def _resolve_day(now, quote_time, k_date):
+    """判定 now 所在自然日是否为 A 股交易日，返回 (trading_day, trade_date)。
+    依据顺序：周末休市 → 腾讯行情时间戳日期或日K最后日期等于今天 → 开盘宽限期内按交易日 →
+    否则视为休市（节假日），trade_date 取最近交易日。"""
     today = now.strftime("%Y-%m-%d")
-    if trade_date != today or now.weekday() >= 5:
-        return "已收盘", "closed", 1.0, 240
+    if now.weekday() >= 5:
+        return False, (k_date if k_date and k_date <= today else today)
+    q_date = (quote_time or "")[:10]
+    if q_date == today or k_date == today:
+        return True, today
+    if (now.hour * 60 + now.minute) < OPEN_GRACE:
+        return True, today
+    return False, (k_date or q_date or today)
+
+
+def _align_daily(daily, trading_day, today):
+    """交易日开盘前日K还没有今日行：把上一交易日收盘额当作“上日”基准，保持口径一致；
+    休市日（节假日）不做任何挪动，最近交易日与上日仍是最后两根日K。"""
+    d = dict(daily or {})
+    if d and trading_day and not d.get("today_row") and (d.get("last_date") or "") < today:
+        d["trade_date"] = today
+        d["yday_date"], d["yday_sh"], d["yday_sz"] = d["last_date"], d["last_sh"], d["last_sz"]
+        d["yday_total"] = d["last_sh"] + d["last_sz"]
+        d["pre_open_today"] = True
+    return d
+
+
+def _session_state(now, trade_date, trading_day=None):
+    today = now.strftime("%Y-%m-%d")
+    if trading_day is None:
+        trading_day = (trade_date == today) and now.weekday() < 5
+    if not trading_day:
+        return "休市", "closed", 1.0, 240
     m = now.hour * 60 + now.minute + now.second / 60.0
     if m < 9 * 60 + 30:
         return "未开盘", "pre", 0.0, 0
@@ -1193,11 +1260,14 @@ def _build(board_type):
     errors, warnings = [], []
     sources = {}
 
-    daily, meta = resolve("daily", "昨日成交额", [("腾讯", daily_tencent), ("东方财富", daily_em)],
-                          errors, warnings)
+    daily_raw, meta = resolve("daily", "昨日成交额", [("腾讯", daily_tencent), ("东方财富", daily_em)],
+                              errors, warnings)
     sources["daily"] = meta
-    trade_date = (daily or {}).get("trade_date") or now.strftime("%Y-%m-%d")
-    state_text, state_key, elapsed_frac, elapsed_min = _session_state(now, trade_date)
+    qt = _a_quote_time()
+    k_date = (daily_raw or {}).get("last_date") or (daily_raw or {}).get("trade_date")
+    trading_day, trade_date = _resolve_day(now, qt, k_date)
+    daily = _align_daily(daily_raw, trading_day, now.strftime("%Y-%m-%d"))
+    state_text, state_key, elapsed_frac, elapsed_min = _session_state(now, trade_date, trading_day)
 
     board_label = "行业" if board_type == "industry" else "概念"
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -1217,7 +1287,9 @@ def _build(board_type):
             "etf_all": ex.submit(resolve, "etf_all", "全市场宽基合计",
                                  [("腾讯", etf_all)], errors, warnings),
         }
-        if state_key != "pre":
+        # 上日同刻：仅真实交易日盘中/收盘后有意义；休市日（节假日/周末）跳过，
+        # 前端会自动改用“较上日全天”口径（最近交易日全天 vs 再上一交易日全天）
+        if trading_day and state_key != "pre":
             futs["yday_same"] = ex.submit(
                 resolve, "yday_same", "上日同刻成交额",
                 [("腾讯分时", lambda: yday_intraday((daily or {}).get("yday_date")))],
@@ -1265,6 +1337,7 @@ def _build(board_type):
     out = {
         "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
         "trade_date": trade_date,
+        "quote_time": qt,
         "session": state_key,
         "session_text": state_text,
         "board_type": board_type,
@@ -2446,11 +2519,14 @@ def _build_close():
     now = _now()
     errors, warnings = [], []
     sources = {}
-    daily, meta = resolve("daily", "昨日成交额", [("腾讯", daily_tencent), ("东方财富", daily_em)],
-                          errors, warnings)
+    daily_raw, meta = resolve("daily", "昨日成交额", [("腾讯", daily_tencent), ("东方财富", daily_em)],
+                              errors, warnings)
     sources["daily"] = meta
-    trade_date = (daily or {}).get("trade_date") or now.strftime("%Y-%m-%d")
-    state_text, state_key, elapsed_frac, elapsed_min = _session_state(now, trade_date)
+    qt = _a_quote_time()
+    k_date = (daily_raw or {}).get("last_date") or (daily_raw or {}).get("trade_date")
+    trading_day, trade_date = _resolve_day(now, qt, k_date)
+    daily = _align_daily(daily_raw, trading_day, now.strftime("%Y-%m-%d"))
+    state_text, state_key, elapsed_frac, elapsed_min = _session_state(now, trade_date, trading_day)
 
     with ThreadPoolExecutor(max_workers=9) as ex:
         futs = {
@@ -2520,6 +2596,7 @@ def _build_close():
     out = {
         "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
         "trade_date": trade_date,
+        "quote_time": qt,
         "session": state_key,
         "session_text": state_text,
         "errors": errors, "warnings": warnings, "sources": sources,
@@ -2579,17 +2656,17 @@ def get_nav_state(now=None):
         c = _nav_cache
         if c["data"] and (time.time() - c["ts"] < NAV_TTL):
             return c["data"]
-    trade_date = now.strftime("%Y-%m-%d")
+    k_date = ""
     with _last_good_lock:
         g = _last_good.get("daily")
     if g:
         try:
-            td = (g.get("data") or {}).get("trade_date")
-            if td:
-                trade_date = td
+            dd = g.get("data") or {}
+            k_date = dd.get("last_date") or dd.get("trade_date") or ""
         except Exception:  # noqa
-            pass
-    state_text, state_key, _, _ = _session_state(now, trade_date)
+            k_date = ""
+    trading_day, trade_date = _resolve_day(now, _a_quote_time(), k_date)
+    state_text, state_key, _, _ = _session_state(now, trade_date, trading_day)
     data = {
         "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
         "date": trade_date,

@@ -308,6 +308,31 @@
   .lv-val{text-align:right; font-weight:700; color:var(--text)}
   .lv-dist{text-align:right; font-size:12px; font-weight:600}
 
+  /* ---------- 页头提示：个人学习参考 / AI 生成；隐藏自动降级横幅 ---------- */
+  .ai-notice{
+    display:inline-flex; align-items:center; gap:7px; flex:0 1 auto; min-width:0; max-width:100%;
+    padding:5px 11px; border-radius:999px;
+    font-size:12px; font-weight:700; letter-spacing:.2px; color:#ffe3a3; line-height:1.4;
+    background:linear-gradient(90deg, rgba(245,185,66,.22), rgba(255,138,61,.10) 65%, rgba(245,185,66,.05));
+    border:1px solid rgba(245,185,66,.55);
+    box-shadow:0 0 0 1px rgba(245,185,66,.08), 0 0 16px rgba(245,185,66,.14);
+  }
+  .ai-notice .ico{
+    flex:0 0 auto; width:16px; height:16px; border-radius:50%;
+    display:inline-flex; align-items:center; justify-content:center;
+    background:var(--gold); color:#1b1405; font-size:11px; font-weight:900; line-height:1;
+  }
+  .ai-notice .t{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0}
+  .ai-notice .hl{color:#ffd23f; font-weight:800}
+  #warnBanner{display:none!important}
+  .risk-hl{
+    display:inline-block; color:#ffd76a; font-weight:800; letter-spacing:.3px;
+    padding:1px 9px; border-radius:6px;
+    background:linear-gradient(90deg, rgba(245,185,66,.22), rgba(255,138,61,.10));
+    border:1px solid rgba(245,185,66,.45);
+    text-shadow:0 0 12px rgba(245,185,66,.35); white-space:nowrap;
+  }
+
   /* ---------- footer ---------- */
   .foot{margin:26px 2px 0; padding-top:14px; border-top:1px solid var(--line2); font-size:11.5px; color:var(--dim); line-height:1.9}
   .foot b{color:var(--muted); font-weight:600}
@@ -324,11 +349,14 @@
     .topbar{flex-wrap:wrap; padding:11px 18px; gap:10px}
     .nav{order:3; width:100%; display:flex; margin-right:0}
     .nav a{flex:1; text-align:center; padding:6px 4px}
+    .controls{order:4; width:100%; justify-content:flex-start}
+    .ai-notice{flex:1 0 100%}
     main{padding:14px 18px 26px}
     .g-sec{grid-template-columns:1fr}
   }
   @media (max-width:720px){
     .topbar{padding:11px 14px}
+    .ai-notice{font-size:11.5px; padding:4px 10px; gap:6px}
     main{padding:12px 14px 24px}
     .card{padding:14px 14px; border-radius:14px}
     .hero-main{padding:18px 16px 18px}
@@ -382,6 +410,7 @@
     <a id="navClose" href="/close" class="active">收盘复盘</a>
   </nav>
   <div class="controls">
+    <div class="ai-notice" role="note" title="本网页为个人学习参考之用 · 全部内容由 AI 生成 · 请注意甄别 · 不构成投资建议"><span class="ico">!</span><span class="t">个人学习参考 · <span class="hl">全部 AI 生成</span> · <span class="hl">注意甄别</span></span></div>
     <div class="status-pill" id="statusPill"><span class="dot"></span><span id="sessionText">加载中</span></div>
     <button class="btn primary" id="refreshBtn">重新生成</button>
   </div>
@@ -543,7 +572,7 @@
     <footer class="foot">
       <div>数据来源：腾讯行情（指数 / 分时 / 日K / 全市场快照 / 资金）、东方财富（涨跌停池）、财联社（备源） · 生成时间 <b id="ts">—</b> · 耗时 <b id="bms">—</b> ms</div>
       <div>口径说明：宽基 ETF 为全市场宽基样本（剔除行业/主题/策略 ETF）合计；「主力净额」为各数据源对大单资金的统计口径，不同源之间略有差异；「情绪温度」为涨跌比、涨跌停、量能、连板高度的加权自定义分值。</div>
-      <div>免责声明：本页面为公开行情数据的整理与规则化复盘，不构成任何投资建议。市场有风险，投资需谨慎。</div>
+      <div>免责声明：本页面为公开行情数据的整理与规则化复盘，不构成任何投资建议。<strong class="risk-hl">市场有风险，投资需谨慎。</strong></div>
     </footer>
   </div>
 </main>
@@ -1056,7 +1085,8 @@
 
     var pill = $('statusPill'), st = $('sessionText');
     if(a.session === 'closed'){
-      pill.className = 'status-pill closed'; st.textContent = '已收盘 · ' + (a.trade_date || '');
+      var _head = (a.session_text === '休市') ? '休市' : '已收盘';
+      pill.className = 'status-pill closed'; st.textContent = _head + ' · ' + (a.trade_date || '');
     } else {
       pill.className = 'status-pill live'; st.textContent = (a.session_text || '交易中') + ' · 盘中预览';
     }
