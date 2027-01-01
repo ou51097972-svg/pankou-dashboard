@@ -259,6 +259,8 @@
   .net.up .bar{background:var(--up)} .net.down .bar{background:var(--down)}
   .net.amt .bar{background:#6ea2ff} .net.amt span{font-weight:600}
   .net span{position:relative; z-index:1; font-weight:700}
+  .net5{margin-top:3px; font-size:10.5px; color:var(--dim); line-height:1.3}
+  .net5 b{font-weight:600}
   .pct-strong{font-weight:700}
   .leader-cell{max-width:120px; overflow:hidden; text-overflow:ellipsis; text-align:right}
   .leader-cell em{font-style:normal; font-size:10.5px; margin-left:4px}
@@ -428,6 +430,7 @@
 <div class="meta-row">
   <span>最后更新 <b id="ts" class="num">--</b></span>
   <span>交易日 <b id="tradeDate" class="num">--</b></span>
+  <span>行情 <b id="qt" class="num">--</b></span>
   <span>数据源 <b>东方财富（主）· 腾讯 / 财联社（备）· 本地缓存（兜底）</b></span>
   <span class="right" id="refreshNote">--</span>
 </div>
@@ -451,7 +454,7 @@
       <div class="turn-sub">
         <span>沪市 <b class="num" id="shAmt">--</b></span>
         <span>深市 <b class="num" id="szAmt">--</b></span>
-        <span>上日同刻 <b class="num" id="ydaySameAmt">--</b></span>
+        <span id="ydaySameWrap">上日同刻 <b class="num" id="ydaySameAmt">--</b></span>
         <span>昨日全天 <b class="num" id="ydayAmt">--</b></span>
       </div>
       <div class="split-bar"><div class="sh" id="shSplit" style="width:50%"></div><div class="sz" id="szSplit" style="width:50%"></div></div>
@@ -555,7 +558,7 @@
       <table id="secUpTable"></table>
     </div>
     <div class="card tbl-wrap">
-      <div class="tbl-head"><div class="name"><span class="dot green"></span><span id="downBoardTitle">行业跌幅榜</span></div><div class="hint">TOP 8</div></div>
+      <div class="tbl-head"><div class="name"><span class="dot green"></span><span id="downBoardTitle">行业跌幅榜</span></div><div class="hint" id="downBoardHint">TOP 8</div></div>
       <table id="secDownTable"></table>
     </div>
     <div class="card tbl-wrap">
@@ -629,6 +632,7 @@
     // meta
     $("ts").textContent = d.ts || "--";
     $("tradeDate").textContent = d.trade_date || "--";
+    $("qt").textContent = d.quote_time ? String(d.quote_time).slice(5, 16) : "--";
     const pill = $("statusPill");
     pill.className = "status-pill " + (d.session === "trading" ? "trading" : "");
     $("sessionText").textContent = d.session_text || "--";
@@ -687,6 +691,8 @@
     $("szAmt").textContent = fmtAmount(t.sz);
     $("ydayAmt").textContent = fmtAmount(t.yday_total);
     $("ydaySameAmt").textContent = isNum(t.yday_same) ? fmtAmount(t.yday_same) : "--";
+    const sameWrap = $("ydaySameWrap");
+    if (sameWrap) sameWrap.style.display = (d.session === "closed" && !isNum(t.yday_same)) ? "none" : "";
     const cmpDate = t.yday_same_date || t.yday_date;
     const cmpClock = t.yday_same_clock ? (" " + t.yday_same_clock) : "";
     $("turnNote").textContent = cmpDate ? ("对比上一交易日 " + cmpDate + cmpClock) : "对比上一交易日";
@@ -787,6 +793,9 @@
   function sectorTableHtml(rows, kind, label){
     if (!rows.length) return '<tbody><tr class="empty-row"><td colspan="5">暂无数据</td></tr></tbody>';
     const maxAbs = Math.max.apply(null, rows.map(r => Math.abs(r.main_net || 0)).concat([1]));
+    const isUpSide = (kind === "up" || kind === "in");
+    const leadHead = isUpSide ? "领涨股" : "最强股";
+    const leadTip = isUpSide ? "板块内涨幅最高的个股" : "板块内涨幅最高的个股（板块下跌时为最抗跌股）";
     let body = "";
     rows.slice(0, 8).forEach((r, i) => {
       const pctCls = signCls(r.pct);
@@ -796,12 +805,12 @@
         <td><span class="rank ${i < 3 ? "top" : ""}">${i + 1}</span><span class="sname">${esc(r.name)}</span>
             <div class="scode">${label} · 涨 ${r.up || 0} / 跌 ${r.down || 0}</div></td>
         <td class="num ${pctCls} pct-strong">${fmtPct(r.pct)}</td>
-        <td><span class="net ${netCls}"><i class="bar" style="width:${w.toFixed(1)}%"></i><span>${fmtNet(r.main_net)}</span></span></td>
+        <td><span class="net ${netCls}"><i class="bar" style="width:${w.toFixed(1)}%"></i><span>${fmtNet(r.main_net)}</span></span>${isNum(r.main_net_5d) ? `<div class="net5">5日 <b class="${signCls(r.main_net_5d)}">${fmtNet(r.main_net_5d)}</b></div>` : ""}</td>
         <td class="num ${signCls(r.main_pct)}">${fmtPct(r.main_pct)}</td>
         <td class="num leader-cell" title="${esc(r.leader)}">${esc(r.leader || "--")}${isNum(r.leader_pct) ? '<em class="' + signCls(r.leader_pct) + '">' + fmtPct(r.leader_pct) + '</em>' : ''}</td>
       </tr>`;
     });
-    return `<thead><tr><th>板块</th><th>涨跌幅</th><th>主力净额</th><th>净占比</th><th>领涨股</th></tr></thead><tbody>${body}</tbody>`;
+    return `<thead><tr><th>板块</th><th>涨跌幅</th><th>主力净额（今日 / 5日）</th><th>净占比</th><th title="${leadTip}">${leadHead}</th></tr></thead><tbody>${body}</tbody>`;
   }
 
   function etfTableHtml(rows, mode, emptyMsg){
@@ -896,10 +905,17 @@
 
   function renderSectors(sec){
     const label = state.board === "concept" ? "概念" : "行业";
+    const dn = sec.losers || [];
+    const negCnt = dn.filter(x => isNum(x.pct) && x.pct < 0).length;
+    const weak = dn.length > 0 && negCnt < dn.length / 2;
     $("upBoardTitle").textContent = label + "涨幅榜";
-    $("downBoardTitle").textContent = label + "跌幅榜";
+    $("downBoardTitle").textContent = weak ? (label + "弱势榜") : (label + "跌幅榜");
+    const dh = $("downBoardHint");
+    if (dh) dh.textContent = weak
+      ? ((negCnt === 0 ? "无一下跌" : ("仅 " + negCnt + " 个下跌")) + " · 涨幅靠后")
+      : "TOP 8";
     $("secUpTable").innerHTML = sectorTableHtml(sec.gainers || [], "up", label);
-    $("secDownTable").innerHTML = sectorTableHtml(sec.losers || [], "down", label);
+    $("secDownTable").innerHTML = sectorTableHtml(dn, "down", label);
     $("secInTable").innerHTML = sectorTableHtml(sec.inflow || [], "in", label);
     $("secOutTable").innerHTML = sectorTableHtml(sec.outflow || [], "out", label);
   }

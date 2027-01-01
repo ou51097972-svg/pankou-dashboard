@@ -559,7 +559,8 @@ def _boards_em(board_type, sort_col, desc, limit=8):
                      "pct": _num(x.get("f3")), "main_net": _num(x.get("f62")) or 0.0,
                      "main_pct": _num(x.get("f184")),
                      "up": int(_num(x.get("f104")) or 0), "down": int(_num(x.get("f105")) or 0),
-                     "leader": x.get("f128") or "", "leader_pct": _num(x.get("f136"))})
+                     "leader": x.get("f128") or "", "leader_pct": _num(x.get("f136")),
+                     "main_net_5d": None, "pct_5d": None})
     return rows
 
 
@@ -607,6 +608,9 @@ def boards_tencent(board_type):
             "main_pct": round(net_wan / amt_wan * 100, 2) if (amt_wan and net_wan is not None) else None,
             "up": up, "down": down, "leader": leader.get("name") or "",
             "leader_pct": _num(leader.get("zdf")),
+            "main_net_5d": ((_num(rec.get("zljlr_d5")) or 0.0) * 1e4
+                            if rec.get("zljlr_d5") is not None else None),
+            "pct_5d": _num(rec.get("zdf_d5")),
         })
     if len(rows) < 8:
         raise RuntimeError("腾讯板块榜数据不足")
@@ -1216,6 +1220,35 @@ def _calendar_status(date_str):
     return date_str not in (info.get("closed") or [])
 
 
+# 法定节假日名称（仅用于首页休市日的状态文案，把“休市”显示为具体节日名）。
+# 只列交易所因节日休市的工作日所在区间；区间内的周末仍按普通休市显示「休市」。
+# calendar.json 同步到新年份后如缺少对应区间，会自动回退为「休市」。
+_HOLIDAY_SPANS = [
+    ("2026-01-01", "2026-01-03", "元旦"),
+    ("2026-02-14", "2026-02-23", "春节"),
+    ("2026-04-04", "2026-04-06", "清明节"),
+    ("2026-05-01", "2026-05-05", "劳动节"),
+    ("2026-06-19", "2026-06-21", "端午节"),
+    ("2026-09-25", "2026-09-27", "中秋节"),
+    ("2026-10-01", "2026-10-07", "国庆节"),
+    ("2027-01-01", "2027-01-03", "元旦"),
+    ("2027-02-05", "2027-02-14", "春节"),
+    ("2027-04-03", "2027-04-05", "清明节"),
+    ("2027-05-01", "2027-05-05", "劳动节"),
+    ("2027-06-09", "2027-06-09", "端午节"),
+    ("2027-09-15", "2027-09-15", "中秋节"),
+    ("2027-10-01", "2027-10-07", "国庆节"),
+]
+
+
+def _holiday_name(date_str):
+    """返回 date_str 所属法定节假日名称（如「元旦」），不在节假日区间返回空串。"""
+    for start, end, name in _HOLIDAY_SPANS:
+        if start <= date_str <= end:
+            return name
+    return ""
+
+
 def _prev_trade_date(date_str, cal=None):
     """用日历回推 date_str 之前的最近一个交易日；日历覆盖不全时回退为最近工作日。"""
     d = datetime.strptime(date_str, "%Y-%m-%d").date()
@@ -1398,6 +1431,11 @@ def _build(board_type):
     trading_day, trade_date = _resolve_day(now, qt, k_date)
     daily = _align_daily(daily_raw, trading_day, now.strftime("%Y-%m-%d"))
     state_text, state_key, elapsed_frac, elapsed_min = _session_state(now, trade_date, trading_day)
+    # 首页状态文案：节日休市（工作日）显示节日名，周末/普通休市仍显示「休市」
+    if state_text == "休市" and not trading_day and now.weekday() < 5:
+        _hname = _holiday_name(now.strftime("%Y-%m-%d"))
+        if _hname:
+            state_text = _hname
 
     board_label = "行业" if board_type == "industry" else "概念"
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -1412,8 +1450,8 @@ def _build(board_type):
             "etf": ex.submit(resolve, "etf", "宽基ETF",
                              [("东方财富", etf_em), ("腾讯", etf_tencent)], errors, warnings),
             "boards": ex.submit(resolve, f"boards_{board_type}", f"{board_label}板块榜",
-                                [("东方财富", lambda: boards_em(board_type)),
-                                 ("腾讯", lambda: boards_tencent(board_type))], errors, warnings),
+                                [("腾讯", lambda: boards_tencent(board_type)),
+                                 ("东方财富", lambda: boards_em(board_type))], errors, warnings),
             "etf_all": ex.submit(resolve, "etf_all", "全市场宽基合计",
                                  [("腾讯", etf_all)], errors, warnings),
         }
@@ -1928,8 +1966,17 @@ def _build_hk():
     today = _now().strftime("%Y-%m-%d")
     qtimes = [x.get("time") or "" for x in watch] or [x.get("time") or "" for x in idx]
     quote_time = max((q.replace("/", "-") for q in qtimes if q), default="")
-    if quote_time and quote_time[:10] != today and sess["state"] in ("trading", "lunch"):
-        sess = {"state": "closed", "text": "休市（最近交易日 " + quote_time[5:10] + "）", "date": today}
+    qt_date = quote_time[:10] if quote_time else ""
+    if qt_date and qt_date != today:
+        if sess["state"] in ("trading", "lunch"):
+            # 已过开盘时间但行情仍停在他日 → 今日为港股公假，按休市处理
+            sess = {"state": "closed", "text": "休市（最近交易日 " + quote_time[5:10] + "）",
+                    "date": qt_date, "half_day": bool(sess.get("half_day"))}
+        elif sess["state"] == "closed":
+            # 周末 / 收盘后行情仍停在他日（公假）：显示休市，交易日回退到最近交易日
+            if str(sess.get("text") or "").startswith("已收盘"):
+                sess["text"] = "休市（最近交易日 " + quote_time[5:10] + "）"
+            sess["date"] = qt_date
 
     return {"ts": _ts_str(), "build_ms": int((time.time() - t0) * 1000),
             "errors": errors, "warnings": warnings, "sources": sources,
@@ -2966,10 +3013,9 @@ def _prewarm_loop():
 
 
 def start_background():
-    if _prewarm_started[0]:
-        return
-    _prewarm_started[0] = True
-    threading.Thread(target=_prewarm_loop, name="prewarm", daemon=True).start()
+    if not _prewarm_started[0]:
+        _prewarm_started[0] = True
+        threading.Thread(target=_prewarm_loop, name="prewarm", daemon=True).start()
 
 
 # ==========================================================================

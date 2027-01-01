@@ -321,6 +321,13 @@
   .lv-row.sup .lv-kind{background:var(--down-soft); color:#5fe3b1}
   .lv-row.now .lv-kind{background:rgba(245,185,66,.16); color:var(--gold)}
   .lv-row.now .lv-val{color:var(--gold)}
+  .lv-bar{margin:2px 0 10px}
+  .lv-track{position:relative; height:8px; border-radius:6px; background:linear-gradient(90deg, rgba(22,199,132,.28), rgba(126,152,214,.18) 50%, rgba(255,77,94,.28))}
+  .lv-dot{position:absolute; top:50%; width:9px; height:9px; border-radius:50%; transform:translate(-50%,-50%); border:1.5px solid #0b1224}
+  .lv-dot.sup{background:#16c784} .lv-dot.res{background:#ff4d5e}
+  .lv-now{position:absolute; top:-5px; bottom:-5px; width:2px; background:#f5b942; transform:translateX(-50%); box-shadow:0 0 8px rgba(245,185,66,.65)}
+  .lv-legend{display:flex; flex-wrap:wrap; gap:3px 12px; margin-top:9px; font-size:10.5px; color:var(--dim)}
+  .lv-legend .sup{color:#5fe3b1} .lv-legend .now{color:#f5b942; font-weight:700} .lv-legend .res{color:#ff9aa4}
   .lv-name{color:#d5e0f4; white-space:nowrap}
   .lv-val{text-align:right; font-weight:700; color:var(--text)}
   .lv-dist{text-align:right; font-size:12px; font-weight:600}
@@ -590,6 +597,7 @@
         </div>
         <div class="card">
           <div class="card-head"><div class="card-title">上证关键点位</div><div class="card-note" id="watchLevelNote"></div></div>
+          <div id="lvBar" class="lv-bar"></div>
           <div id="watchLevels" class="lv-list"></div>
           <div class="sub-title">量能门槛</div>
           <div id="watchVol"></div>
@@ -907,7 +915,8 @@
     var rows = items.slice(-20);
     var n = rows.length;
     var W = 680, H = 240, L = 40, R = 40, T = 30, B = 32;
-    var slot = (W - L - R) / n, ih = H - T - B, base = H - B;
+    var slots = Math.max(n, 10);
+    var slot = (W - L - R) / slots, ih = H - T - B, base = H - B;
     var mx = 0;
     rows.forEach(function(r){ mx = Math.max(mx, r.total || 0); });
     mx = (mx || 1) * 1.14;
@@ -926,7 +935,7 @@
     var bw = Math.min(30, slot * 0.54);
     var pts = [];
     rows.forEach(function(r, i){
-      var x = L + slot * i + slot / 2;
+      var x = L + slot * (slots - n + i) + slot / 2;
       var h = Math.max(2, ih * (r.total || 0) / mx);
       var y = base - h;
       var last = i === n - 1;
@@ -1062,7 +1071,8 @@
   function fundRows(list, dir){
     if(!list || !list.length) return emptyBox('资金榜数据暂不可用');
     return list.slice(0, 8).map(function(x){
-      return '<div class="frow"><span class="fname" title="' + esc(x.name) + '">' + esc(x.name) + '</span>'
+      return '<div class="frow">'
+        + '<span class="fname" title="' + esc(x.name) + '">' + esc(x.name) + '</span>'
         + '<span class="fpct num ' + clsOf(x.pct) + '">' + pctStr(x.pct) + '</span>'
         + '<span class="fnet num ' + dir + '">' + fmtSignedYi(x.main_net) + '</span></div>';
     }).join('');
@@ -1103,6 +1113,32 @@
   }
 
   /* ---------------- watch ---------------- */
+  function renderLevelBar(lvs, close){
+    var el = document.getElementById('lvBar');
+    if(!el) return;
+    var vals = [];
+    (lvs || []).forEach(function(x){ if(isNum(x.value)) vals.push({ v: Number(x.value), k: x.kind === 'res' ? 'res' : 'sup' }); });
+    if(isNum(close)) vals.push({ v: Number(close), k: 'now' });
+    if(vals.length < 2){ el.innerHTML = ''; return; }
+    var hi = Math.max.apply(null, vals.map(function(x){ return x.v; }));
+    var lo = Math.min.apply(null, vals.map(function(x){ return x.v; }));
+    var span = hi - lo || 1, pad = span * 0.08;
+    lo -= pad; hi += pad; span = hi - lo;
+    var dots = '', line = '';
+    vals.forEach(function(x){
+      var pos = ((x.v - lo) / span * 100).toFixed(2) + '%';
+      if(x.k === 'now') line = '<i class="lv-now" style="left:' + pos + '"></i>';
+      else dots += '<i class="lv-dot ' + x.k + '" style="left:' + pos + '" title="' + x.v.toFixed(2) + '"></i>';
+    });
+    var sups = vals.filter(function(x){ return x.k === 'sup'; }).map(function(x){ return x.v; }).sort(function(a, b){ return b - a; });
+    var ress = vals.filter(function(x){ return x.k === 'res'; }).map(function(x){ return x.v; }).sort(function(a, b){ return a - b; });
+    var lg = [];
+    if(sups.length) lg.push('<span class="sup">支撑 ' + sups.map(function(v){ return v.toFixed(2); }).join(' / ') + '</span>');
+    if(isNum(close)) lg.push('<span class="now">现价 ' + Number(close).toFixed(2) + '</span>');
+    if(ress.length) lg.push('<span class="res">压力 ' + ress.map(function(v){ return v.toFixed(2); }).join(' / ') + '</span>');
+    el.innerHTML = '<div class="lv-track">' + dots + line + '</div><div class="lv-legend">' + lg.join('') + '</div>';
+  }
+
   function renderWatch(a){
     var w = a.watch || {};
     $('watchFocus').textContent = w.summary || '暂无关注要点';
@@ -1145,6 +1181,7 @@
         + '</div>';
     }).join('') : emptyBox('点位数据暂不可用');
     $('watchLevelNote').textContent = isNum(close) ? ('现价 ' + close.toFixed(2)) : '';
+    renderLevelBar(lvs, close);
 
     var v = w.volume || {};
     var st = v.streak || 0;
