@@ -156,6 +156,8 @@
   .prog-tick{position:absolute; top:-4px; bottom:-4px; width:2px; background:#f5b942; border-radius:2px; opacity:.95}
   .prog-label span:last-child{color:#c9a558}
   .prog-label span:last-child b{color:#f5cf7a}
+  .prog-delta{margin-top:6px; font-size:11px; color:var(--dim)}
+  .prog-delta b{font-weight:600}
 
   /* heat */
   .heat-body{display:flex; align-items:center; gap:16px; margin-top:6px}
@@ -261,6 +263,7 @@
   .net span{position:relative; z-index:1; font-weight:700}
   .net5{margin-top:3px; font-size:10.5px; color:var(--dim); line-height:1.3}
   .net5 b{font-weight:600}
+  .net5 em{font-style:normal; font-weight:600; margin-left:6px}
   .pct-strong{font-weight:700}
   .leader-cell{max-width:120px; overflow:hidden; text-overflow:ellipsis; text-align:right}
   .leader-cell em{font-style:normal; font-size:10.5px; margin-left:4px}
@@ -462,7 +465,7 @@
         <span><i style="background:#4e8cff"></i>沪市 <b id="shShare">--</b></span>
         <span><i style="background:#8b7bff"></i>深市 <b id="szShare">--</b></span>
       </div>
-      <div class="prog-wrap">
+      <div class="prog-wrap" id="progWrap">
         <div class="prog-label">
           <span>量能进度（今日成交 / 昨日全天）<b id="progPct">--</b></span>
           <span>时间进度 <b id="timePct">--</b></span>
@@ -471,6 +474,7 @@
           <div class="prog-fill" id="progFill" style="width:0%"></div>
           <div class="prog-tick" id="progTick" style="left:0%"></div>
         </div>
+        <div class="prog-delta" id="progDelta"></div>
       </div>
     </div>
 
@@ -594,7 +598,20 @@
     ctrl: null,
     lastOk: 0,
     online: true,
+    session: "trading",
   };
+  /* 休市/未开盘时按交易状态自动降频，用户手动选择的间隔作为下限 */
+  function effectiveInterval(){
+    if (state.session === "trading") return state.interval;
+    if (state.session === "pre" || state.session === "lunch") return Math.max(state.interval, 30);
+    return Math.max(state.interval, 60);
+  }
+  function refreshNoteText(){
+    if (state.paused) return "已暂停自动刷新";
+    const eff = effectiveInterval();
+    const auto = eff > state.interval ? "（休市自动降频）" : "";
+    return "每 " + eff + " 秒自动刷新" + auto;
+  }
 
   /* ---------------- formatters ---------------- */
   const isNum = (v) => typeof v === "number" && isFinite(v);
@@ -636,6 +653,7 @@
     const pill = $("statusPill");
     pill.className = "status-pill " + (d.session === "trading" ? "trading" : "");
     $("sessionText").textContent = d.session_text || "--";
+    state.session = d.session || "closed";
 
     // 错误 / 降级提示
     const wb = $("warnBanner");
@@ -654,7 +672,7 @@
     renderFlow("flowOutTable", (d.fund && d.fund.outflow) || [], "out");
     renderEtf(d.etf || {});
     renderSectors(d.sectors || {});
-    $("refreshNote").textContent = state.paused ? "已暂停自动刷新" : ("每 " + state.interval + " 秒自动刷新");
+    $("refreshNote").textContent = refreshNoteText();
   }
 
   function renderIndices(list){
@@ -716,14 +734,27 @@
     $("shShare").textContent = total > 0 ? shShare.toFixed(1) + "%" : "--";
     $("szShare").textContent = total > 0 ? (100 - shShare).toFixed(1) + "%" : "--";
 
+    const progWrap = $("progWrap");
     const prog = isNum(t.progress_pct) ? t.progress_pct : 0;
     const timePct = isNum(t.time_progress_pct) ? t.time_progress_pct : 0;
+    // 量能/时间进度仅盘中节奏有意义；休市日全天对比已由 deltaChip 呈现
+    if (progWrap) progWrap.style.display = d.session === "closed" ? "none" : "";
     $("progPct").textContent = isNum(t.progress_pct) ? prog.toFixed(1) + "%" : "--";
     $("timePct").textContent = timePct.toFixed(1) + "%";
     const fill = $("progFill");
     fill.style.width = Math.max(0, Math.min(100, prog)).toFixed(2) + "%";
     fill.className = "prog-fill" + (prog > timePct * 1.15 ? " warm" : prog < timePct * 0.85 ? " cool" : "");
     $("progTick").style.left = Math.max(0, Math.min(100, timePct)).toFixed(2) + "%";
+    const gap = prog - timePct;
+    const delta = $("progDelta");
+    if (delta) {
+      if (isNum(t.progress_pct) && isNum(t.time_progress_pct) && timePct > 0) {
+        const word = gap > 1.5 ? "量能快于时间" : gap < -1.5 ? "量能慢于时间" : "量能与时间基本同步";
+        delta.innerHTML = word + (Math.abs(gap) > 1.5
+          ? ' <b class="' + signCls(gap) + '">' + (gap > 0 ? "+" : "") + gap.toFixed(1) + "pct</b>"
+          : "");
+      } else delta.textContent = "";
+    }
   }
 
   const TONE_COLORS = {hot:"#ff4d5e", warm:"#ff8a3d", neutral:"#f5c542", cool:"#4e8cff", cold:"#2bb3a3"};
@@ -805,12 +836,12 @@
         <td><span class="rank ${i < 3 ? "top" : ""}">${i + 1}</span><span class="sname">${esc(r.name)}</span>
             <div class="scode">${label} · 涨 ${r.up || 0} / 跌 ${r.down || 0}</div></td>
         <td class="num ${pctCls} pct-strong">${fmtPct(r.pct)}</td>
-        <td><span class="net ${netCls}"><i class="bar" style="width:${w.toFixed(1)}%"></i><span>${fmtNet(r.main_net)}</span></span>${isNum(r.main_net_5d) ? `<div class="net5">5日 <b class="${signCls(r.main_net_5d)}">${fmtNet(r.main_net_5d)}</b></div>` : ""}</td>
+        <td><span class="net ${netCls}"><i class="bar" style="width:${w.toFixed(1)}%"></i><span>${fmtNet(r.main_net)}</span></span>${isNum(r.main_net_5d) ? `<div class="net5" title="近 5 个交易日累计主力净额（腾讯口径）">5日 <b class="${signCls(r.main_net_5d)}">${fmtNet(r.main_net_5d)}</b>${isNum(r.pct_5d) ? `<em class="${signCls(r.pct_5d)}">${fmtPct(r.pct_5d)}</em>` : ""}</div>` : ""}</td>
         <td class="num ${signCls(r.main_pct)}">${fmtPct(r.main_pct)}</td>
         <td class="num leader-cell" title="${esc(r.leader)}">${esc(r.leader || "--")}${isNum(r.leader_pct) ? '<em class="' + signCls(r.leader_pct) + '">' + fmtPct(r.leader_pct) + '</em>' : ''}</td>
       </tr>`;
     });
-    return `<thead><tr><th>板块</th><th>涨跌幅</th><th>主力净额（今日 / 5日）</th><th>净占比</th><th title="${leadTip}">${leadHead}</th></tr></thead><tbody>${body}</tbody>`;
+    return `<thead><tr><th>板块</th><th>涨跌幅</th><th title="今日主力净额 / 近 5 个交易日累计主力净额（腾讯口径，附 5 日涨跌幅）">主力净额（今日 / 5日）</th><th>净占比</th><th title="${leadTip}">${leadHead}</th></tr></thead><tbody>${body}</tbody>`;
   }
 
   function etfTableHtml(rows, mode, emptyMsg){
@@ -937,10 +968,11 @@
   function schedule(delaySec){
     clearTimeout(state.timer);
     if (state.paused) { $("refreshNote").textContent = "已暂停自动刷新"; return; }
-    const d = isNum(delaySec) ? delaySec : state.interval;
+    const eff = effectiveInterval();
+    const d = isNum(delaySec) ? delaySec : eff;
     state.timer = setTimeout(() => load(), d * 1000);
-    $("refreshNote").textContent = (d === state.interval)
-      ? ("每 " + state.interval + " 秒自动刷新")
+    $("refreshNote").textContent = (d === eff)
+      ? refreshNoteText()
       : ("连接异常，将在 " + d + " 秒后自动重试");
   }
 
@@ -1009,6 +1041,7 @@
     state.interval = Number(e.target.value) || 10;
     localStorage.setItem("dash_interval", String(state.interval));
     $("intervalEcho").textContent = state.interval;
+    $("refreshNote").textContent = refreshNoteText();
     if (!state.paused) { clearTimeout(state.timer); load(); }
   });
   $("pauseBtn").addEventListener("click", () => {

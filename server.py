@@ -1540,7 +1540,19 @@ def _build(board_type):
 _cache = {}
 _cache_lock = threading.Lock()
 _build_locks = {k: threading.Lock() for k in ("industry", "concept")}
-CACHE_TTL = 3.0
+CACHE_TTL = 3.0          # 交易中：保持 10 秒级实时
+CACHE_TTL_PRE = 30.0     # 未开盘 / 午间休市
+CACHE_TTL_CLOSED = 300.0 # 已收盘 / 节假日休市：行情不变，避免高频请求触发限流
+
+
+def _snap_ttl(data):
+    """按交易时段决定快照缓存有效期；非交易时段大幅降频。"""
+    s = (data or {}).get("session")
+    if s == "trading":
+        return CACHE_TTL
+    if s in ("pre", "lunch"):
+        return CACHE_TTL_PRE
+    return CACHE_TTL_CLOSED
 
 
 def _build_and_store(board_type, force):
@@ -1548,13 +1560,15 @@ def _build_and_store(board_type, force):
     with lock:
         with _cache_lock:
             e = _cache.get(board_type)
-            if e and not force and (time.time() - e["ts"] < CACHE_TTL):
+            ttl = e.get("ttl", CACHE_TTL) if e else CACHE_TTL
+            if e and not force and (time.time() - e["ts"] < ttl):
                 return e["data"]
         t0 = time.time()
         data = _build(board_type)
         data["build_ms"] = int((time.time() - t0) * 1000)
         with _cache_lock:
-            _cache[board_type] = {"ts": time.time(), "data": data, "refreshing": False}
+            _cache[board_type] = {"ts": time.time(), "data": data,
+                                  "refreshing": False, "ttl": _snap_ttl(data)}
         return data
 
 
@@ -1576,7 +1590,8 @@ def get_snapshot(board_type, force=False):
         entry = _cache.get(board_type)
         if entry and not force:
             age = now - entry["ts"]
-            if age < CACHE_TTL:
+            ttl = entry.get("ttl", CACHE_TTL)
+            if age < ttl:
                 data = dict(entry["data"])
                 data["served"] = {"age": round(age, 1), "cached": True, "refreshing": False}
                 return data
