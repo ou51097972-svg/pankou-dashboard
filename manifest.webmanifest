@@ -1,0 +1,17 @@
+{
+  "name": "盘口实时异动看板",
+  "short_name": "盘口看板",
+  "description": "A股实时盘口 · 港股 · 环球市场 · 收盘复盘（个人学习参考，全部内容由 AI 生成，请注意甄别）",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#070b16",
+  "theme_color": "#0b1224",
+  "lang": "zh-CN",
+  "icons": [
+    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

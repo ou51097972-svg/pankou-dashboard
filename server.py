@@ -11,6 +11,7 @@
 调试: 设置环境变量 DASH_FORCE_FALLBACK=1 可强制跳过主源，验证降级链路。
 """
 import copy
+import gzip
 import json
 import os
 import sys
@@ -1169,10 +1170,135 @@ def compute_heat(total, yday_total, breadth, pools, elapsed_frac, state):
 
 
 # ------------------------- 交易日 / 交易时段判定（含法定节假日） -------------------------
+# 1) 首选：深交所官方整月日历 calendar.json（tools 每日自动补齐，覆盖不到的月份/年份自动回退）
+# 2) 备选：腾讯行情时间戳（节假日会停留在上一交易日）
+# 3) 兜底：日K最后日期 + 开盘后宽限期
+_cal_lock = threading.Lock()
+_cal_cache = {"mtime": -1.0, "data": None}
+_cal_sync_lock = threading.Lock()
+_cal_last_try = [0.0]
+CAL_FILE = os.path.join(BASE_DIR, "calendar.json")
+
+
+def _calendar_load(force=False):
+    """读取 calendar.json：{"years": {"2027": {"months": [1..12], "closed": ["2027-01-01", ...]}}}"""
+    try:
+        m = os.path.getmtime(CAL_FILE)
+    except OSError:
+        return None
+    with _cal_lock:
+        if not force and _cal_cache["data"] is not None and _cal_cache["mtime"] == m:
+            return _cal_cache["data"]
+    try:
+        with open(CAL_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:  # noqa
+        return None
+    with _cal_lock:
+        _cal_cache.update(mtime=m, data=data)
+    return data
+
+
+def _calendar_status(date_str):
+    """日历判定：True=交易日 False=休市 None=该年/该月未覆盖（交给行情推断）"""
+    cal = _calendar_load()
+    if not cal:
+        return None
+    info = (cal.get("years") or {}).get(date_str[:4])
+    if not info:
+        return None
+    try:
+        mo = int(date_str[5:7])
+    except ValueError:
+        return None
+    if mo not in (info.get("months") or []):
+        return None
+    return date_str not in (info.get("closed") or [])
+
+
+def _prev_trade_date(date_str, cal=None):
+    """用日历回推 date_str 之前的最近一个交易日；日历覆盖不全时回退为最近工作日。"""
+    d = datetime.strptime(date_str, "%Y-%m-%d").date()
+    for _ in range(20):
+        d -= timedelta(days=1)
+        s = d.strftime("%Y-%m-%d")
+        if d.weekday() < 5 and _calendar_status(s) is not False:
+            return s
+    return ""
+
+
+def _calendar_fetch_month(year, month):
+    """深交所官方整月日历：jyrq=日期，jybz=1 交易/0 休市；返回该月休市日列表。"""
+    url = ("https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
+           f"?month={year}-{month}")
+    r = _session().get(url, timeout=(3.0, 8.0),
+                       headers={"Referer": "https://www.szse.cn/", "Accept": "application/json"})
+    r.raise_for_status()
+    data = (r.json() or {}).get("data")
+    if not isinstance(data, list) or len(data) < 28:
+        raise RuntimeError("交易所尚未发布该月日历")
+    closed, seen = [], set()
+    for rec in data:
+        ds = str(rec.get("jyrq") or "")
+        if len(ds) != 10:
+            raise RuntimeError("日历字段异常")
+        seen.add(ds)
+        if str(rec.get("jybz")) == "0":
+            closed.append(ds)
+    if len(seen) < 28:
+        raise RuntimeError("日历日期不完整")
+    return sorted(closed)
+
+
+def calendar_sync(now=None, force=False):
+    """补齐当年（及 11 月起的次年）未覆盖月份并写回 calendar.json；网络失败静默保留旧文件。"""
+    now = now or _now()
+    if not force and (time.time() - _cal_last_try[0] < 6 * 3600):
+        return False
+    if not _cal_sync_lock.acquire(blocking=False):
+        return False
+    _cal_last_try[0] = time.time()
+    try:
+        cal = _calendar_load() or {}
+        years = cal.get("years") or {}
+        changed = False
+        targets = [now.year] + ([now.year + 1] if now.month >= 11 else [])
+        for y in targets:
+            info = years.get(str(y)) or {"months": [], "closed": []}
+            months = sorted(set(info.get("months") or []))
+            closed = set(info.get("closed") or [])
+            for m in range(1, 13):
+                if m in months:
+                    continue
+                try:
+                    cs = _calendar_fetch_month(y, m)
+                except Exception:  # noqa
+                    break  # 该月未发布：不再试后续月份，下次再补
+                months.append(m)
+                closed.update(cs)
+                changed = True
+            if months:
+                years[str(y)] = {"months": sorted(months), "closed": sorted(closed)}
+        if changed:
+            cal = {"source": "深交所官方月历 szse monthList",
+                   "updated": now.strftime("%Y-%m-%d %H:%M:%S"), "years": years}
+            tmp = CAL_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cal, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, CAL_FILE)
+            with _cal_lock:
+                _cal_cache.update(mtime=-1.0, data=None)
+        return changed
+    except Exception:  # noqa
+        return False
+    finally:
+        _cal_sync_lock.release()
+
+
 _qt_cache = {"ts": 0.0, "value": ""}
 _qt_lock = threading.Lock()
 QT_TTL = 12.0          # 腾讯行情时间戳缓存秒数
-OPEN_GRACE = 9 * 60 + 33   # 开盘后给行情刷新的宽限（此前后仅凭周末判断）
+OPEN_GRACE = 9 * 60 + 33   # 无日历可查时，开盘后给行情刷新的宽限
 
 
 def _a_quote_time():
@@ -1207,11 +1333,15 @@ def _a_quote_time():
 
 def _resolve_day(now, quote_time, k_date):
     """判定 now 所在自然日是否为 A 股交易日，返回 (trading_day, trade_date)。
-    依据顺序：周末休市 → 腾讯行情时间戳日期或日K最后日期等于今天 → 开盘宽限期内按交易日 →
-    否则视为休市（节假日），trade_date 取最近交易日。"""
+    顺序：周末 → 官方日历（calendar.json）→ 腾讯行情时间戳/日K最后日期 → 开盘宽限期 → 休市。"""
     today = now.strftime("%Y-%m-%d")
     if now.weekday() >= 5:
         return False, (k_date if k_date and k_date <= today else today)
+    cal = _calendar_status(today)
+    if cal is False:
+        return False, (_prev_trade_date(today) or (k_date if k_date and k_date <= today else today))
+    if cal is True:
+        return True, today
     q_date = (quote_time or "")[:10]
     if q_date == today or k_date == today:
         return True, today
@@ -2637,9 +2767,137 @@ def get_close(force=False):
         data = _build_close()
         data["build_ms"] = int((time.time() - t0) * 1000)
         _close_cache.update(ts=time.time(), data=data)
+        try:
+            _history_record(data)
+        except Exception:  # noqa
+            pass
         d = dict(data)
         d["served"] = {"cached": False}
         return d
+
+
+# ==========================================================================
+# 每日复盘留档 + 历史轨迹（history/YYYY-MM-DD.json）
+# ==========================================================================
+HISTORY_DIR = os.path.join(BASE_DIR, "history")
+_hist_lock = threading.Lock()
+
+
+def _history_summary(a):
+    """从 /api/close 结果抽取轻量摘要：趋势图 + 历史表格用，约 1KB/日。"""
+    t = a.get("turnover") or {}
+    b = a.get("breadth") or {}
+    p = a.get("pools") or {}
+    h = a.get("heat") or {}
+    c = a.get("commentary") or {}
+    idx = []
+    for x in (a.get("indices") or []):
+        nm = x.get("name") or x.get("symbol")
+        if nm and x.get("pct") is not None:
+            idx.append({"name": nm, "pct": x.get("pct")})
+    ind = ((a.get("sectors") or {}).get("industry") or {}).get("gainers") or []
+    con = ((a.get("sectors") or {}).get("concept") or {}).get("gainers") or []
+    return {
+        "trade_date": a.get("trade_date"),
+        "total": t.get("total"), "diff": t.get("diff"), "diff_pct": t.get("diff_pct"),
+        "up": b.get("up"), "down": b.get("down"), "flat": b.get("flat"),
+        "up_ratio": b.get("up_ratio"), "median": b.get("median"),
+        "zt": p.get("zt"), "zb": p.get("zb"), "dt": p.get("dt"),
+        "broken_ratio": p.get("broken_ratio"), "max_streak": p.get("max_streak"),
+        "heat_score": h.get("score"), "heat_level": h.get("level"), "heat_tone": h.get("tone"),
+        "verdict": c.get("verdict") or "",
+        "vol_word": c.get("vol_word") or "", "breadth_word": c.get("breadth_word") or "",
+        "top_industry": [x.get("name") for x in ind[:3] if isinstance(x, dict)],
+        "top_concept": [x.get("name") for x in con[:3] if isinstance(x, dict)],
+        "indices": idx,
+    }
+
+
+def _history_payload(a, final=True, source="server"):
+    """生成可直接落盘的留档文档（server 自动写入 与 /api/archive 定时抓取 共用同一份结构）。"""
+    td = str(a.get("trade_date") or "")
+    return {
+        "trade_date": td,
+        "written_at": _now().strftime("%Y-%m-%d %H:%M:%S"),
+        "final": bool(final),
+        "source": source,
+        "summary": _history_summary(a),
+        "commentary": a.get("commentary") or {},
+        "watch": a.get("watch") or {},
+    }
+
+
+def get_archive():
+    """供 GitHub Actions 定时抓取的留档接口：返回 {ok, trade_date, existing, doc}。
+    非收盘状态返回 ok=false（定时任务据此重试/跳过）；已有终版时 existing=true，无需重复写入。"""
+    a = get_close(force=False)
+    if a.get("session") != "closed":
+        return {"ok": False, "trade_date": a.get("trade_date"), "session": a.get("session"),
+                "session_text": a.get("session_text"), "reason": "当前非收盘状态"}
+    td = str(a.get("trade_date") or "")
+    doc = _history_payload(a, final=True, source="archive-api")
+    existing = False
+    try:
+        with open(os.path.join(HISTORY_DIR, td + ".json"), "r", encoding="utf-8") as f:
+            existing = bool((json.load(f) or {}).get("final"))
+    except Exception:  # noqa
+        existing = False
+    return {"ok": True, "trade_date": td, "existing": existing, "doc": doc}
+
+
+def _history_record(a):
+    """收盘（含休市日）后把复盘摘要写入 history/{trade_date}.json。
+    规则：同一交易日只保留一份“终版”——交易日 15:05 前写入标记 final=false，15:05 后被终版覆盖；
+    休市日（trade_date 非当天）直接视为终版。已有 final=true 的文件不再改写。"""
+    if not a or a.get("session") != "closed":
+        return False
+    td = str(a.get("trade_date") or "")
+    if len(td) != 10 or td.count("-") != 2:
+        return False
+    now = _now()
+    final = (now.hour * 60 + now.minute) >= 15 * 60 + 5 or td != now.strftime("%Y-%m-%d")
+    path = os.path.join(HISTORY_DIR, td + ".json")
+    with _hist_lock:
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                if old.get("final") or not final:
+                    return False
+        except Exception:  # noqa
+            pass
+        payload = _history_payload(a, final=bool(final))
+        try:
+            os.makedirs(HISTORY_DIR, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+            return True
+        except Exception:  # noqa
+            return False
+
+
+def get_history(limit=40):
+    """返回按交易日升序的留档列表（最近 limit 个交易日）。"""
+    try:
+        names = sorted(n for n in os.listdir(HISTORY_DIR) if n.endswith(".json"))
+    except OSError:
+        names = []
+    items = []
+    for n in names[-limit:]:
+        try:
+            with open(os.path.join(HISTORY_DIR, n), "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            s = dict(obj.get("summary") or {})
+            d = s.pop("trade_date", None) or n[:-5]
+            s["date"] = d
+            s["final"] = bool(obj.get("final"))
+            items.append(s)
+        except Exception:  # noqa
+            continue
+    return {"count": len(items), "items": items,
+            "rule": "每个交易日收盘后自动留存一份复盘摘要（交易日 15:05 后终版）"}
 
 
 # ==========================================================================
@@ -2681,25 +2939,71 @@ def get_nav_state(now=None):
 
 
 # ==========================================================================
+# 后台预热：让 /api/close 在有人访问时直接命中缓存（冷启 7s → 秒开）
+# ==========================================================================
+_hit = {"ts": 0.0}
+_prewarm_started = [False]
+
+
+def _prewarm_loop():
+    while True:
+        try:
+            calendar_sync()
+            now = _now()
+            m = now.hour * 60 + now.minute
+            recent = (time.time() - _hit["ts"]) < 600
+            edge = (11 * 60 + 30 <= m <= 11 * 60 + 45) or (15 * 60 <= m <= 15 * 60 + 15)
+            if recent or edge:
+                ns = get_nav_state()
+                if ns.get("close_visible"):
+                    with _close_lock:
+                        age = time.time() - _close_cache["ts"] if _close_cache.get("data") else 1e9
+                    if age > 20.0:
+                        get_close(force=True)
+        except Exception:  # noqa
+            pass
+        time.sleep(20)
+
+
+def start_background():
+    if _prewarm_started[0]:
+        return
+    _prewarm_started[0] = True
+    threading.Thread(target=_prewarm_loop, name="prewarm", daemon=True).start()
+
+
+# ==========================================================================
 # HTTP 服务
 # ==========================================================================
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+    def _send(self, code, body, ctype="application/json; charset=utf-8", cache="no-store"):
         data = body.encode("utf-8") if isinstance(body, str) else body
+        gz = False
+        try:
+            if (len(data) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "")
+                    and any(k in ctype for k in ("text/", "json", "javascript", "svg", "manifest"))):
+                data = gzip.compress(data, 6)
+                gz = True
+        except Exception:  # noqa
+            gz = False
         try:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def do_GET(self):
+        _hit["ts"] = time.time()
         u = urlparse(self.path)
         pages = {"/": "index.html", "/index.html": "index.html",
                  "/hk": "hk.html", "/hk.html": "hk.html",
@@ -2713,6 +3017,33 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, f.read(), "text/html; charset=utf-8")
             except OSError:
                 self._send(404, page + " not found", "text/plain; charset=utf-8")
+            return
+        static = {"/favicon.svg": ("favicon.svg", "image/svg+xml; charset=utf-8"),
+                  "/favicon.ico": ("favicon.svg", "image/svg+xml; charset=utf-8"),
+                  "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+                  "/icon-192.png": ("icon-192.png", "image/png"),
+                  "/icon-512.png": ("icon-512.png", "image/png"),
+                  "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png")}
+        if u.path in static:
+            name, ctype = static[u.path]
+            path = os.path.join(BASE_DIR, name)
+            try:
+                with open(path, "rb") as f:
+                    self._send(200, f.read(), ctype, cache="public, max-age=86400")
+            except OSError:
+                self._send(404, json.dumps({"error": "not found"}))
+            return
+        if u.path == "/api/history":
+            try:
+                self._send(200, json.dumps(get_history(), ensure_ascii=False))
+            except Exception as e:  # noqa
+                self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+            return
+        if u.path == "/api/archive":
+            try:
+                self._send(200, json.dumps(get_archive(), ensure_ascii=False))
+            except Exception as e:  # noqa
+                self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             return
         if u.path in ("/api/hk", "/api/global"):
             qs = parse_qs(u.query)
@@ -2749,8 +3080,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             return
         if u.path == "/api/health":
+            cal = _calendar_load() or {}
+            try:
+                hist_n = len([n for n in os.listdir(HISTORY_DIR) if n.endswith(".json")])
+            except OSError:
+                hist_n = 0
             self._send(200, json.dumps({"ok": True, "time": _now().isoformat(),
-                                        "force_fallback": FORCE_FALLBACK}))
+                                        "force_fallback": FORCE_FALLBACK,
+                                        "calendar_years": sorted((cal.get("years") or {}).keys()),
+                                        "history_days": hist_n,
+                                        "gzip": "gzip" in (self.headers.get("Accept-Encoding") or "")},
+                                       ensure_ascii=False))
             return
         self._send(404, json.dumps({"error": "not found"}))
 
@@ -2781,6 +3121,10 @@ def main():
         if ip:
             print(f"[dashboard] 局域网 http://{ip}:{port}", flush=True)
     print(f"[dashboard] fallback_test={FORCE_FALLBACK}", flush=True)
+    try:
+        start_background()
+    except Exception:  # noqa
+        pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
